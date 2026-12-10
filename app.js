@@ -1,5 +1,5 @@
 /**
- * Model Tracers — Interactive Canvas UI, High-Res Viewport Bicubic Shading,
+ * Model Tracers — Web Mercator Map Engine, High-Res PolarWx-Tier Precip & Operational Palettes,
  * Synoptic Contours & Circular Spline Parcel Controls
  */
 (function () {
@@ -29,11 +29,47 @@
     logBox.classList.toggle('open');
   };
 
-  // --- 1. MAP PROJECTION & FALLBACK GEOGRAPHY ---
+  // --- 1. TRUE WEB MERCATOR PROJECTION (EPSG:3857) ---
   var canvas = document.getElementById('mapCanvas');
   var ctx = canvas.getContext('2d');
+  var DEG2RAD = Math.PI / 180;
+  var RAD2DEG = 180 / Math.PI;
+
   // Initial view frames CONUS + Tropical Pacific + Gulf/Caribbean + Western Atlantic
-  var view = { lat: 33.0, lon: -102.0, scale: 9.8 };
+  var view = { lat: 34.0, lon: -100.0, scale: 9.5 };
+
+  // Converts latitude (-84..84°) to Web Mercator Y in equatorial degree-equivalents
+  function mercY(lat) {
+    var clamped = Math.max(-84, Math.min(84, lat));
+    return RAD2DEG * Math.log(Math.tan(Math.PI * 0.25 + (clamped * DEG2RAD) * 0.5));
+  }
+
+  // Inverse Web Mercator Y (in degree-equivalents) -> latitude in degrees
+  function invMercY(ym) {
+    return (2 * Math.atan(Math.exp(ym * DEG2RAD)) - Math.PI * 0.5) * RAD2DEG;
+  }
+
+  function project(lat, lon) {
+    return [
+      canvas.width * 0.5 + (lon - view.lon) * view.scale,
+      canvas.height * 0.5 - (mercY(lat) - mercY(view.lat)) * view.scale
+    ];
+  }
+
+  function unproject(x, y) {
+    var ymCenter = mercY(view.lat);
+    var ym = ymCenter - (y - canvas.height * 0.5) / view.scale;
+    return {
+      lat: Math.max(-84, Math.min(84, invMercY(ym))),
+      lon: view.lon + (x - canvas.width * 0.5) / view.scale
+    };
+  }
+
+  function getViewBounds() {
+    var tl = unproject(0, 0);
+    var br = unproject(canvas.width, canvas.height);
+    return { minLat: br.lat - 2, maxLat: tl.lat + 2, minLon: tl.lon - 3, maxLon: br.lon + 3 };
+  }
 
   var mapData = {
     land: [],
@@ -70,42 +106,17 @@
     { n: 'Bogotá', lat: 4.71, lon: -74.07, minS: 8 }, { n: 'Bermuda', lat: 32.30, lon: -64.78, minS: 9 }
   ];
 
-  function getCosCenter() {
-    return Math.max(0.2, Math.cos(view.lat * Math.PI / 180));
-  }
-
-  function project(lat, lon) {
-    var cosC = getCosCenter();
-    return [
-      canvas.width * 0.5 + (lon - view.lon) * view.scale * cosC,
-      canvas.height * 0.5 - (lat - view.lat) * view.scale
-    ];
-  }
-
-  function unproject(x, y) {
-    var cosC = getCosCenter();
-    return {
-      lat: Math.max(-85, Math.min(85, view.lat - (y - canvas.height * 0.5) / view.scale)),
-      lon: view.lon + (x - canvas.width * 0.5) / (view.scale * cosC)
-    };
-  }
-
-  function getViewBounds() {
-    var tl = unproject(0, 0);
-    var br = unproject(canvas.width, canvas.height);
-    return { minLat: br.lat - 2, maxLat: tl.lat + 2, minLon: tl.lon - 3, maxLon: br.lon + 3 };
-  }
-
-  // --- 2. HIGH-RESOLUTION SHADED COLORMAPS & 1024-BIN LUT ENGINE ---
+  // --- 2. UPGRADED METEOROLOGICAL COLOR SCALES & PIECEWISE-LOG PRECIP ENGINE ---
   var useFahrenheit = true;
   var activeShadedField = 'td';
   var showHeightContours = true;
   var showMslpContours = false;
   var showWindBarbs = true;
-  var showPaths = true;
+  var showPaths = false; // Off by default
 
-  var RASTER_W = 512;
-  var RASTER_H = 384;
+  // High-resolution 768x576 offscreen raster for razor-sharp precipitation & moisture boundaries
+  var RASTER_W = 768;
+  var RASTER_H = 576;
   var offCanvas = document.createElement('canvas');
   offCanvas.width = RASTER_W;
   offCanvas.height = RASTER_H;
@@ -113,6 +124,7 @@
   var offImgData = offCtx.createImageData(RASTER_W, RASTER_H);
   var rasterBufA = new Float32Array(RASTER_W * RASTER_H);
   var rasterBufB = new Float32Array(RASTER_W * RASTER_H);
+  var rasterRowLats = new Float32Array(RASTER_H);
   var cachedRasterKey = '';
   var cachedVisBounds = null;
 
@@ -123,7 +135,7 @@
     for (var i = 0; i < stops.length - 1; i++) {
       var a = stops[i], b = stops[i + 1];
       if (val >= a[0] && val <= b[0]) {
-        var f = (val - a[0]) / (b[0] - a[0]);
+        var f = (val - a[0]) / ((b[0] - a[0]) || 1e-6);
         return [
           val,
           Math.round(a[1] + f * (b[1] - a[1])),
@@ -136,71 +148,125 @@
     return last;
   }
 
-  // Operational meteorology multi-stop color tables (internal native units: °C, %, kt, mm/h)
+  // PolarWx logarithmic precipitation anchor tiers (mm/hr) -> uniform colorbar intervals
+  var PRCP_ANCHORS = [0.1, 0.5, 1.25, 4, 11, 22, 40, 65];
+
+  function prcpToNorm(mmHr) {
+    if (mmHr < 0.1) return -1; // strictly dry / transparent
+    var nSeg = PRCP_ANCHORS.length - 1;
+    if (mmHr >= PRCP_ANCHORS[nSeg]) return 1.0;
+    for (var i = 0; i < nSeg; i++) {
+      var a = PRCP_ANCHORS[i], b = PRCP_ANCHORS[i + 1];
+      if (mmHr >= a && mmHr <= b) {
+        var f = Math.log(mmHr / a) / Math.log(b / a);
+        return (i + f) / nSeg;
+      }
+    }
+    return 1.0;
+  }
+
+  function normToPrcp(u) {
+    var nSeg = PRCP_ANCHORS.length - 1;
+    var scaled = Math.max(0, Math.min(nSeg - 1e-6, u * nSeg));
+    var i = Math.floor(scaled);
+    var f = scaled - i;
+    var a = PRCP_ANCHORS[i], b = PRCP_ANCHORS[i + 1];
+    return a * Math.pow(b / a, f);
+  }
+
   var COLOR_RAMPS = {
+    // Operational SPC / Pivotal Moisture Scale: Arid Tan -> Sage -> Emerald -> Tropical Teal -> Cobalt -> Violet
     td: {
-      label: 'Dewpoint', minVal: -22, maxVal: 26, isTemp: true,
+      label: 'Dewpoint', minVal: -24, maxVal: 26, isTemp: true, monotonic: false,
+      ticksC: [-24, -12, 0, 12, 24],
       stops: [
-        [-25, 84, 56, 40, 145],   [-15, 122, 86, 58, 155],  [-8, 158, 122, 78, 165],
-        [-2, 189, 168, 92, 172],  [3, 166, 201, 101, 180],  [7, 114, 207, 103, 190],
-        [10, 56, 196, 98, 200],   [13, 24, 173, 107, 210],  [15.5, 13, 148, 136, 218],
-        [18, 14, 165, 213, 226],  [20.5, 59, 130, 246, 232],[23, 139, 92, 246, 238],
-        [26, 217, 70, 239, 245]
+        [-26, 92, 62, 42, 165],    [-18, 128, 90, 59, 172],   [-10, 166, 128, 84, 178],
+        [-3, 198, 179, 112, 184],  [2, 174, 212, 118, 194],   [7, 110, 209, 102, 206],
+        [11, 46, 186, 88, 216],    [14.5, 18, 152, 104, 226], [17.5, 13, 148, 136, 234],
+        [20, 14, 132, 209, 240],   [22.5, 67, 85, 232, 244],  [24.5, 147, 51, 234, 248],
+        [27, 232, 121, 249, 252]
       ]
     },
+    // High-Contrast Synoptic Thermal Palette with crisp 0°C / 32°F cyan-blue freezing line
     temp: {
-      label: 'Temperature', minVal: -36, maxVal: 40, isTemp: true,
+      label: 'Temperature', minVal: -36, maxVal: 42, isTemp: true, monotonic: false,
+      ticksC: [-36, -18, 0, 18, 36],
       stops: [
-        [-40, 216, 180, 254, 215],[-30, 147, 51, 234, 210], [-20, 79, 70, 229, 205],
-        [-10, 37, 99, 235, 200],  [-2, 6, 182, 212, 198],   [0, 34, 211, 238, 200],
-        [5, 52, 211, 153, 198],   [12, 132, 204, 22, 198],  [18, 250, 204, 21, 202],
-        [24, 251, 146, 60, 212],  [30, 239, 68, 68, 222],   [36, 185, 28, 28, 232],
-        [42, 244, 114, 182, 240]
+        [-40, 245, 208, 254, 232], [-30, 168, 85, 247, 228],  [-20, 88, 66, 227, 224],
+        [-10, 29, 104, 228, 220],  [-2, 14, 165, 233, 218],   [0, 56, 229, 245, 224],
+        [5, 45, 212, 170, 216],    [11, 74, 208, 92, 216],    [17, 178, 224, 52, 218],
+        [22, 250, 204, 21, 224],   [27, 249, 125, 24, 230],   [32, 228, 48, 42, 238],
+        [37, 158, 20, 36, 244],    [43, 249, 168, 212, 248]
       ]
     },
+    // Subsidence Dry-Air Ochre -> Clear Mid-RH -> Saturated Emerald/Cyan/Cloud-White
     rh: {
-      label: 'Relative Humidity', minVal: 10, maxVal: 100, unit: '%', clampMin: 0, clampMax: 100,
+      label: 'Relative Humidity', minVal: 10, maxVal: 100, unit: '%', clampMin: 0, clampMax: 100, monotonic: true,
+      ticksRaw: [10, 30, 55, 80, 100],
       stops: [
-        [5, 110, 71, 43, 145],    [20, 146, 104, 66, 130],  [35, 120, 113, 108, 95],
-        [50, 100, 130, 140, 90],  [62, 110, 207, 150, 155], [72, 52, 211, 153, 185],
-        [82, 16, 185, 129, 210],  [90, 6, 182, 212, 228],   [97, 125, 211, 252, 242],
-        [100, 224, 242, 254, 248]
+        [5, 133, 77, 30, 185],     [18, 161, 98, 42, 160],    [32, 145, 118, 82, 105],
+        [48, 100, 116, 139, 55],   [62, 92, 198, 138, 150],   [74, 34, 197, 118, 198],
+        [84, 13, 162, 158, 224],   [92, 14, 145, 218, 238],   [97, 125, 211, 252, 248],
+        [100, 232, 246, 255, 252]
       ]
     },
+    // Operational Isotach / Jet-Streak Scale (transparent calm winds -> cyan -> yellow -> red -> magenta core)
     wspd: {
-      label: 'Wind Speed', minVal: 10, maxVal: 120, unit: 'kt', clampMin: 0,
+      label: 'Wind Speed', minVal: 10, maxVal: 125, unit: 'kt', clampMin: 0, monotonic: false,
+      ticksRaw: [10, 35, 65, 95, 125],
       stops: [
-        [0, 15, 23, 42, 0],       [8, 30, 58, 138, 45],     [16, 37, 99, 235, 135],
-        [25, 14, 165, 233, 170],  [35, 34, 197, 94, 190],   [48, 234, 179, 8, 208],
-        [62, 249, 115, 22, 222],  [78, 239, 68, 68, 232],   [95, 217, 70, 239, 240],
-        [115, 192, 132, 252, 245],[135, 255, 255, 255, 250]
+        [0, 15, 23, 42, 0],        [10, 25, 52, 118, 0],      [15, 37, 99, 235, 115],
+        [24, 14, 165, 233, 175],   [35, 34, 197, 124, 198],   [48, 234, 201, 22, 216],
+        [62, 249, 122, 22, 228],   [78, 232, 48, 48, 238],    [95, 217, 56, 210, 245],
+        [112, 196, 132, 252, 250], [130, 255, 248, 255, 254]
       ]
     },
+    // Crisp PolarWx-Style Logarithmic Precipitation Rate Tiers (mm/hr)
     prcp: {
-      label: 'Precip Rate (1h)', minVal: 0, maxVal: 12, unit: 'mm/h', clampMin: 0,
+      label: 'Precip Rate', minVal: 0.1, maxVal: 65, unit: 'mm/hr', clampMin: 0, monotonic: true,
+      isLogPrcp: true,
+      ticksRaw: [0.1, 0.5, 1.25, 4, 11, 22, 40],
+      // Sharp semi-stepped transitions at 0.1, 0.5, 1.25, 4, 11, 22, 40 mm/hr
       stops: [
-        [0.0, 0, 0, 0, 0],        [0.07, 0, 0, 0, 0],       [0.12, 134, 239, 172, 145],
-        [0.4, 74, 222, 128, 178], [1.0, 34, 197, 94, 200],  [2.0, 21, 128, 61, 215],
-        [3.5, 250, 204, 21, 224], [5.5, 249, 115, 22, 232], [8.0, 220, 38, 38, 240],
-        [11.0, 192, 38, 211, 246],[15.0, 245, 208, 254, 250]
+        [0.10, 158, 248, 148, 210], [0.47, 112, 234, 108, 222],
+        [0.51, 52, 206, 62, 232],   [1.20, 30, 172, 44, 238],
+        [1.28, 16, 132, 30, 242],   [3.85, 10, 96, 22, 246],
+        [4.12, 252, 228, 42, 248],  [10.5, 245, 158, 14, 250],
+        [11.3, 242, 72, 34, 252],   [21.2, 204, 24, 24, 253],
+        [22.6, 156, 18, 36, 254],   [38.8, 124, 16, 68, 254],
+        [40.8, 217, 56, 238, 255],  [65.0, 176, 38, 255, 255]
       ]
     }
   };
 
-  // Prebuild 1024-entry RGBA Look-Up Tables for instant O(1) pixel coloring
+  // Prebuild 1024-entry RGBA Look-Up Tables (index 0 reserved for dry <0.1 mm/hr on prcp)
   var LUT_SIZE = 1024;
   Object.keys(COLOR_RAMPS).forEach(function (k) {
     var cfg = COLOR_RAMPS[k];
     var lut = new Uint8Array(LUT_SIZE * 4);
-    var span = cfg.maxVal - cfg.minVal;
-    for (var i = 0; i < LUT_SIZE; i++) {
-      var v = cfg.minVal + (i / (LUT_SIZE - 1)) * span;
-      var rgba = sampleStops(v, cfg.stops);
-      var i4 = i << 2;
-      lut[i4] = rgba[1];
-      lut[i4 + 1] = rgba[2];
-      lut[i4 + 2] = rgba[3];
-      lut[i4 + 3] = rgba[4];
+    if (cfg.isLogPrcp) {
+      lut[0] = 0; lut[1] = 0; lut[2] = 0; lut[3] = 0; // < 0.1 mm/hr completely transparent
+      for (var p = 1; p < LUT_SIZE; p++) {
+        var u = (p - 1) / (LUT_SIZE - 2);
+        var mm = normToPrcp(u);
+        var pRgba = sampleStops(mm, cfg.stops);
+        var p4 = p << 2;
+        lut[p4] = pRgba[1];
+        lut[p4 + 1] = pRgba[2];
+        lut[p4 + 2] = pRgba[3];
+        lut[p4 + 3] = pRgba[4];
+      }
+    } else {
+      var span = cfg.maxVal - cfg.minVal;
+      for (var i = 0; i < LUT_SIZE; i++) {
+        var v = cfg.minVal + (i / (LUT_SIZE - 1)) * span;
+        var rgba = sampleStops(v, cfg.stops);
+        var i4 = i << 2;
+        lut[i4] = rgba[1];
+        lut[i4 + 1] = rgba[2];
+        lut[i4 + 2] = rgba[3];
+        lut[i4 + 3] = rgba[4];
+      }
     }
     cfg.lut = lut;
   });
@@ -208,27 +274,22 @@
   function cToDisplay(c) { return useFahrenheit ? (c * 9 / 5 + 32) : c; }
 
   // --- 3. CIRCULAR PARCEL STATE & TRAJECTORY COORDINATION ---
-  var RING_COUNT = 12; // 1 center point + 12 circumference points = 13 parcels
+  var RING_COUNT = 12;
   var windField = null;
-  var activeDomainMode = 'basin'; // 'basin' | 'custom'
   var currentTIdx = 168;
   var anchorTIdx = 168;
   var playTimer = null;
 
   var centerSeed = { lat: 36.5, lon: -100.0 };
-  // Offsets stored in isotropic physical degree-equivalents (dyDeg, dxDeg) so circle stays round at any latitude
   var seedOffsets = [];
   var trajectories = [];
 
   function defaultCircleRadiusDeg() {
-    if (!windField) return 0.9;
-    var minSpan = Math.min(windField.maxLat - windField.minLat, windField.maxLon - windField.minLon);
-    // ~0.9° radius (~100 km, half the size of the old 3.6° square), scaling gently on tight regional boxes
-    return Math.min(0.9, Math.max(0.45, minSpan * 0.032));
+    return 0.9; // Half the size of the original 3x3 square, conformal circle in Web Mercator
   }
 
   function initCircularOffsets(radiusDeg) {
-    seedOffsets = [{ dyDeg: 0, dxDeg: 0 }]; // index 0 = center parcel
+    seedOffsets = [{ dyDeg: 0, dxDeg: 0 }];
     for (var k = 0; k < RING_COUNT; k++) {
       var theta = (k / RING_COUNT) * Math.PI * 2;
       seedOffsets.push({
@@ -241,7 +302,7 @@
 
   function seedLatLon(idx) {
     var off = seedOffsets[idx];
-    var cosLat = Math.max(0.2, Math.cos(centerSeed.lat * Math.PI / 180));
+    var cosLat = Math.max(0.2, Math.cos(centerSeed.lat * DEG2RAD));
     return {
       lat: centerSeed.lat + off.dyDeg,
       lon: centerSeed.lon + off.dxDeg / cosLat
@@ -269,7 +330,7 @@
     initCircularOffsets(rDeg);
     recomputeAllTrajectories();
     updateTimelineUI(currentTIdx);
-    log('Placed circular parcel cluster (r=' + rDeg.toFixed(2) + '°) at map center, tIdx=' + anchorTIdx +
+    log('Anchored circular parcel cluster at map center, tIdx=' + anchorTIdx +
       ' (' + centerSeed.lat.toFixed(2) + '°, ' + centerSeed.lon.toFixed(2) + '°)', 'log-ok');
   }
 
@@ -285,10 +346,16 @@
     var cbCtx = cbC.getContext('2d');
     var img = cbCtx.createImageData(cbC.width, cbC.height);
 
+    // For precipitation, show the 6 active PolarWx tiers [0.1 .. 40+] evenly across the bar
+    var prcpBarMaxNorm = 6 / 7;
+
     for (var x = 0; x < cbC.width; x++) {
-      var val = cfg.minVal + (x / (cbC.width - 1)) * (cfg.maxVal - cfg.minVal);
+      var frac = x / (cbC.width - 1);
+      var val = cfg.isLogPrcp
+        ? normToPrcp(frac * prcpBarMaxNorm)
+        : (cfg.minVal + frac * (cfg.maxVal - cfg.minVal));
       var rgba = sampleStops(val, cfg.stops);
-      var alpha = activeShadedField === 'prcp' && val < 0.08 ? 40 : Math.max(165, rgba[4]);
+      var alpha = Math.max(185, rgba[4]);
       for (var y = 0; y < cbC.height; y++) {
         var p = (y * cbC.width + x) * 4;
         img.data[p] = rgba[1];
@@ -306,12 +373,25 @@
 
     var ticksEl = document.getElementById('cbTicks');
     ticksEl.innerHTML = '';
-    for (var k = 0; k <= 4; k++) {
-      var vRaw = cfg.minVal + (k / 4) * (cfg.maxVal - cfg.minVal);
-      var vDisp = cfg.isTemp ? cToDisplay(vRaw) : vRaw;
-      var sp = document.createElement('span');
-      sp.textContent = activeShadedField === 'prcp' ? vDisp.toFixed(1) : Math.round(vDisp);
-      ticksEl.appendChild(sp);
+    if (cfg.isLogPrcp) {
+      cfg.ticksRaw.forEach(function (tVal, idx) {
+        var sp = document.createElement('span');
+        sp.textContent = idx === cfg.ticksRaw.length - 1 ? (tVal + '+') : String(tVal);
+        ticksEl.appendChild(sp);
+      });
+    } else if (cfg.isTemp) {
+      for (var k = 0; k <= 4; k++) {
+        var vC = cfg.minVal + (k / 4) * (cfg.maxVal - cfg.minVal);
+        var spT = document.createElement('span');
+        spT.textContent = Math.round(cToDisplay(vC));
+        ticksEl.appendChild(spT);
+      }
+    } else {
+      cfg.ticksRaw.forEach(function (tVal) {
+        var spR = document.createElement('span');
+        spR.textContent = Math.round(tVal);
+        ticksEl.appendChild(spR);
+      });
     }
   }
 
@@ -469,7 +549,6 @@
     }
   }
 
-  // Draws a smooth closed periodic Catmull-Rom cubic Bézier boundary through screen points pts[]
   function traceSmoothClosedRing(pts) {
     var n = pts.length;
     if (n < 3) return;
@@ -533,8 +612,7 @@
     if (visMaxLat - visMinLat < 0.05 || visMaxLon - visMinLon < 0.05) return null;
 
     var key = [
-      wf.modelId, wf.level, wf.minLat, wf.minLon, wf.maxLat, wf.maxLon,
-      currentTIdx, activeShadedField,
+      wf.modelId, wf.level, currentTIdx, activeShadedField,
       visMinLat.toFixed(3), visMaxLat.toFixed(3), visMinLon.toFixed(3), visMaxLon.toFixed(3)
     ].join('_');
 
@@ -543,9 +621,17 @@
     var visBounds = { minLat: visMinLat, maxLat: visMaxLat, minLon: visMinLon, maxLon: visMaxLon };
     var cfg = COLOR_RAMPS[activeShadedField];
 
+    // Precompute exact Web Mercator latitude for each raster pixel row
+    var ymTop = mercY(visMaxLat);
+    var ymBot = mercY(visMinLat);
+    var ymSpan = ymTop - ymBot;
+    for (var py = 0; py < RASTER_H; py++) {
+      rasterRowLats[py] = invMercY(ymTop - (py / (RASTER_H - 1)) * ymSpan);
+    }
+
     if (activeShadedField === 'wspd') {
-      Engine.sampleRasterBicubic(wf, wf.u, currentTIdx, visBounds, RASTER_W, RASTER_H, null, null, rasterBufA);
-      Engine.sampleRasterBicubic(wf, wf.v, currentTIdx, visBounds, RASTER_W, RASTER_H, null, null, rasterBufB);
+      Engine.sampleRasterBicubic(wf, wf.u, currentTIdx, visBounds, rasterRowLats, RASTER_W, RASTER_H, null, null, false, rasterBufA);
+      Engine.sampleRasterBicubic(wf, wf.v, currentTIdx, visBounds, rasterRowLats, RASTER_W, RASTER_H, null, null, false, rasterBufB);
       for (var m = 0; m < rasterBufA.length; m++) {
         rasterBufA[m] = Math.hypot(rasterBufA[m], rasterBufB[m]) * 1.94384;
       }
@@ -554,27 +640,47 @@
                    activeShadedField === 'temp' ? wf.temp :
                    activeShadedField === 'rh' ? wf.rh : wf.prcp;
       Engine.sampleRasterBicubic(
-        wf, srcArr, currentTIdx, visBounds, RASTER_W, RASTER_H,
-        cfg.clampMin, cfg.clampMax, rasterBufA
+        wf, srcArr, currentTIdx, visBounds, rasterRowLats, RASTER_W, RASTER_H,
+        cfg.clampMin, cfg.clampMax, cfg.monotonic, rasterBufA
       );
     }
 
     var lut = cfg.lut;
-    var minV = cfg.minVal;
-    var invSpan = (LUT_SIZE - 1) / (cfg.maxVal - minV);
     var data = offImgData.data;
     var totalPx = RASTER_W * RASTER_H;
 
-    for (var k = 0; k < totalPx; k++) {
-      var idx = ((rasterBufA[k] - minV) * invSpan) | 0;
-      if (idx < 0) idx = 0;
-      else if (idx >= LUT_SIZE) idx = LUT_SIZE - 1;
-      var l4 = idx << 2;
-      var p4 = k << 2;
-      data[p4] = lut[l4];
-      data[p4 + 1] = lut[l4 + 1];
-      data[p4 + 2] = lut[l4 + 2];
-      data[p4 + 3] = lut[l4 + 3];
+    if (cfg.isLogPrcp) {
+      var lutScale = LUT_SIZE - 2;
+      for (var kp = 0; kp < totalPx; kp++) {
+        var mmVal = rasterBufA[kp];
+        var pIdx = 0;
+        if (mmVal >= 0.1) {
+          var uNorm = prcpToNorm(mmVal);
+          pIdx = 1 + ((uNorm * lutScale) | 0);
+          if (pIdx < 1) pIdx = 1;
+          else if (pIdx >= LUT_SIZE) pIdx = LUT_SIZE - 1;
+        }
+        var lp4 = pIdx << 2;
+        var pp4 = kp << 2;
+        data[pp4] = lut[lp4];
+        data[pp4 + 1] = lut[lp4 + 1];
+        data[pp4 + 2] = lut[lp4 + 2];
+        data[pp4 + 3] = lut[lp4 + 3];
+      }
+    } else {
+      var minV = cfg.minVal;
+      var invSpan = (LUT_SIZE - 1) / (cfg.maxVal - minV);
+      for (var k = 0; k < totalPx; k++) {
+        var idx = ((rasterBufA[k] - minV) * invSpan) | 0;
+        if (idx < 0) idx = 0;
+        else if (idx >= LUT_SIZE) idx = LUT_SIZE - 1;
+        var l4 = idx << 2;
+        var p4 = k << 2;
+        data[p4] = lut[l4];
+        data[p4 + 1] = lut[l4 + 1];
+        data[p4 + 2] = lut[l4 + 2];
+        data[p4 + 3] = lut[l4 + 3];
+      }
     }
 
     offCtx.putImageData(offImgData, 0, 0);
@@ -591,15 +697,15 @@
     ctx.fillRect(0, 0, W, H);
 
     // 1. Land & Lakes
-    drawCulledFeatures(mapData.land, vb, true, '#111d30', null, 0);
+    drawCulledFeatures(mapData.land, vb, true, '#121f33', null, 0);
     drawCulledFeatures(mapData.lakes, vb, true, '#06101e', '#1e3a5f', 0.7);
 
-    // 2. Graticule
-    ctx.strokeStyle = 'rgba(51, 65, 85, 0.35)';
+    // 2. Web Mercator Graticule
+    ctx.strokeStyle = 'rgba(51, 65, 85, 0.34)';
     ctx.lineWidth = 0.8;
     ctx.fillStyle = '#475569';
     ctx.font = '10px sans-serif';
-    for (var lat = -80; lat <= 80; lat += 10) {
+    for (var lat = -70; lat <= 70; lat += 10) {
       var py = project(lat, view.lon)[1];
       if (py >= 0 && py <= H) {
         ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(W, py); ctx.stroke();
@@ -614,7 +720,7 @@
       }
     }
 
-    // 3. High-Res Bicubic Shaded Forecast Parameter (rendered over visible intersection under borders)
+    // 3. High-Res Mercator-Aligned Shaded Parameter
     if (windField && activeShadedField) {
       var visB = updateShadedOffscreen();
       if (visB) {
@@ -623,17 +729,17 @@
         ctx.save();
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
-        ctx.globalAlpha = 0.66;
+        ctx.globalAlpha = activeShadedField === 'prcp' ? 0.84 : 0.68;
         ctx.drawImage(offCanvas, pNW[0], pNW[1], pSE[0] - pNW[0], pSE[1] - pNW[1]);
         ctx.restore();
       }
     }
 
-    // 4. Vector Rivers, State Borders, International Borders & Coastlines
+    // 4. Crisp Vector Rivers, State Borders, International Borders & Coastlines
     drawCulledFeatures(mapData.rivers, vb, false, null, 'rgba(30, 64, 110, 0.55)', 0.8);
-    drawCulledFeatures(mapData.states, vb, false, null, 'rgba(148, 163, 184, 0.40)', 0.9);
-    drawCulledFeatures(mapData.borders, vb, false, null, 'rgba(203, 213, 225, 0.65)', 1.3);
-    drawCulledFeatures(mapData.coast, vb, false, null, 'rgba(226, 232, 240, 0.76)', 1.35);
+    drawCulledFeatures(mapData.states, vb, false, null, 'rgba(148, 163, 184, 0.44)', 0.9);
+    drawCulledFeatures(mapData.borders, vb, false, null, 'rgba(226, 232, 240, 0.70)', 1.3);
+    drawCulledFeatures(mapData.coast, vb, false, null, 'rgba(241, 245, 249, 0.80)', 1.35);
 
     // 5. Reference Cities
     ctx.font = '10px sans-serif';
@@ -644,17 +750,17 @@
       var cp = project(city.lat, city.lon);
       ctx.fillStyle = '#94a3b8';
       ctx.fillRect(cp[0] - 1.5, cp[1] - 1.5, 3, 3);
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
+      ctx.fillStyle = 'rgba(241, 245, 249, 0.88)';
       ctx.fillText(city.n, cp[0] + 5, cp[1] + 3);
     }
 
     if (!windField) return;
 
-    // 6. Domain Bounding Box
+    // 6. Moisture Basin Domain Bounding Box
     var dNW = project(windField.maxLat, windField.minLon);
     var dSE = project(windField.minLat, windField.maxLon);
     ctx.save();
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
     ctx.setLineDash([6, 6]);
     ctx.lineWidth = 1.3;
     ctx.strokeRect(dNW[0], dNW[1], dSE[0] - dNW[0], dSE[1] - dNW[1]);
@@ -664,14 +770,14 @@
     if (showMslpContours) {
       var mslpGrid = Engine.buildUpsampledGrid(windField, windField.mslp, currentTIdx, 3);
       drawContours(mslpGrid, 4, {
-        color: 'rgba(253, 224, 71, 0.78)',
+        color: 'rgba(253, 224, 71, 0.80)',
         labelColor: '#fde047',
         majorWidth: 1.5,
         minorWidth: 1.0,
         dashed: true
       });
       var r2d = mslpGrid.raw2D;
-      var radCheck = windField.nLat >= 15 ? 2 : 1;
+      var radCheck = 2;
       for (var ri = radCheck; ri < windField.nLat - radCheck; ri++) {
         for (var ci = radCheck; ci < windField.nLon - radCheck; ci++) {
           var vCenter = r2d[ri][ci];
@@ -713,21 +819,24 @@
       });
     }
 
-    // 9. Zoom-Adaptive Wind Barbs
+    // 9. Mercator-Uniform Wind Barbs (even screen pixel density at all latitudes)
     if (showWindBarbs) {
       ctx.save();
       ctx.strokeStyle = 'rgba(203, 213, 225, 0.62)';
       ctx.fillStyle = 'rgba(203, 213, 225, 0.62)';
       ctx.lineWidth = 1.1;
-      var bStepLat = Math.max(windField.dLat * 0.5, Math.round((46 / view.scale) * 2) / 2);
-      var bStepLon = Math.max(windField.dLon * 0.5, Math.round((46 / (view.scale * getCosCenter())) * 2) / 2);
-      var startLat = Math.max(windField.minLat + 0.5, Math.floor(vb.minLat / bStepLat) * bStepLat);
-      var endLat = Math.min(windField.maxLat - 0.5, vb.maxLat);
-      var startLon = Math.max(windField.minLon + 0.5, Math.floor(vb.minLon / bStepLon) * bStepLon);
+
+      var stepMerc = Math.max(2.0, Math.round((48 / view.scale) * 2) / 2);
+      var startLon = Math.max(windField.minLon + 0.5, Math.floor(vb.minLon / stepMerc) * stepMerc);
       var endLon = Math.min(windField.maxLon - 0.5, vb.maxLon);
 
-      for (var bLat = startLat; bLat <= endLat; bLat += bStepLat) {
-        for (var bLon = startLon; bLon <= endLon; bLon += bStepLon) {
+      var ymMin = mercY(Math.max(windField.minLat + 0.5, vb.minLat));
+      var ymMax = mercY(Math.min(windField.maxLat - 0.5, vb.maxLat));
+      var startYm = Math.ceil(ymMin / stepMerc) * stepMerc;
+
+      for (var ym = startYm; ym <= ymMax; ym += stepMerc) {
+        var bLat = invMercY(ym);
+        for (var bLon = startLon; bLon <= endLon; bLon += stepMerc) {
           var bw = Engine.getWindAt(windField, bLat, bLon, currentTIdx);
           if (!bw) continue;
           var bp = project(bLat, bLon);
@@ -739,7 +848,7 @@
 
     if (!trajectories.length) return;
 
-    // 10. Forward & Backward Trajectory Paths
+    // 10. Forward & Backward Trajectory Paths (toggled off by default)
     if (showPaths) {
       for (var i = 0; i < trajectories.length; i++) {
         var tr = trajectories[i];
@@ -771,7 +880,7 @@
       }
     }
 
-    // 11. Active Smooth Circular / Deforming Fluid Ring Boundary (indices 1..RING_COUNT)
+    // 11. Active Smooth Circular / Deforming Fluid Ring Boundary
     if (trajectories.length > RING_COUNT) {
       var ringPts = [];
       for (var rIdx = 1; rIdx <= RING_COUNT; rIdx++) {
@@ -835,21 +944,21 @@
   function updateInspector(lat, lon) {
     inspCoords.textContent = 'Lat: ' + lat.toFixed(2) + '°, Lon: ' + lon.toFixed(2) + '°';
     if (!windField) return;
-    var uVal = Engine.bicubicField(windField, windField.u, lat, lon, currentTIdx);
+    var uVal = Engine.bicubicField(windField, windField.u, lat, lon, currentTIdx, null, null, false);
     if (uVal === null) {
       inspData.innerHTML = '<span class="insp-muted">Outside fetched model domain</span>';
       return;
     }
-    var vVal = Engine.bicubicField(windField, windField.v, lat, lon, currentTIdx);
-    var zDam = Engine.bicubicField(windField, windField.gh, lat, lon, currentTIdx);
-    var mslp = Engine.bicubicField(windField, windField.mslp, lat, lon, currentTIdx);
-    var tC = Engine.bicubicField(windField, windField.temp, lat, lon, currentTIdx);
-    var tdC = Engine.bicubicField(windField, windField.td, lat, lon, currentTIdx);
-    var rhVal = Engine.bicubicField(windField, windField.rh, lat, lon, currentTIdx, 0, 100);
-    var prcp = Engine.bicubicField(windField, windField.prcp, lat, lon, currentTIdx, 0, null);
+    var vVal = Engine.bicubicField(windField, windField.v, lat, lon, currentTIdx, null, null, false);
+    var zDam = Engine.bicubicField(windField, windField.gh, lat, lon, currentTIdx, null, null, false);
+    var mslp = Engine.bicubicField(windField, windField.mslp, lat, lon, currentTIdx, null, null, false);
+    var tC = Engine.bicubicField(windField, windField.temp, lat, lon, currentTIdx, null, null, false);
+    var tdC = Engine.bicubicField(windField, windField.td, lat, lon, currentTIdx, null, null, false);
+    var rhVal = Engine.bicubicField(windField, windField.rh, lat, lon, currentTIdx, 0, 100, true);
+    var prcp = Engine.bicubicField(windField, windField.prcp, lat, lon, currentTIdx, 0, null, true);
 
     var spdKt = Math.hypot(uVal, vVal) * 1.94384;
-    var dirDeg = (Math.atan2(-uVal, -vVal) * 180 / Math.PI + 360) % 360;
+    var dirDeg = (Math.atan2(-uVal, -vVal) * RAD2DEG + 360) % 360;
     var uSym = useFahrenheit ? '°F' : '°C';
 
     inspData.innerHTML =
@@ -857,7 +966,7 @@
       '<b>T / Td:</b> ' + cToDisplay(tC).toFixed(1) + uSym + ' / ' + cToDisplay(tdC).toFixed(1) + uSym +
       ' (' + Math.round(rhVal) + '% RH)<br>' +
       '<b>Wind:</b> ' + Math.round(dirDeg) + '° @ ' + Math.round(spdKt) + ' kt' +
-      (prcp >= 0.05 ? ' &nbsp;|&nbsp; <b>Pcp:</b> ' + prcp.toFixed(2) + ' mm/h' : '');
+      (prcp >= 0.08 ? ' &nbsp;|&nbsp; <b>Pcp:</b> ' + prcp.toFixed(2) + ' mm/hr' : '');
   }
 
   canvas.addEventListener('mousedown', function (e) {
@@ -877,7 +986,13 @@
         }
       }
     }
-    dragState = { mode: 'pan', startX: mx, startY: my, startLat: view.lat, startLon: view.lon };
+    dragState = {
+      mode: 'pan',
+      startX: mx,
+      startY: my,
+      startMercY: mercY(view.lat),
+      startLon: view.lon
+    };
   });
 
   window.addEventListener('mousemove', function (e) {
@@ -886,9 +1001,9 @@
 
     if (!dragState) return;
     if (dragState.mode === 'pan') {
-      var cosC = Math.max(0.2, Math.cos(dragState.startLat * Math.PI / 180));
-      view.lon = dragState.startLon - (e.clientX - dragState.startX) / (view.scale * cosC);
-      view.lat = Math.max(-75, Math.min(75, dragState.startLat + (e.clientY - dragState.startY) / view.scale));
+      view.lon = dragState.startLon - (e.clientX - dragState.startX) / view.scale;
+      var nextMercY = dragState.startMercY + (e.clientY - dragState.startY) / view.scale;
+      view.lat = Math.max(-75, Math.min(78, invMercY(nextMercY)));
       drawAll();
     } else if (dragState.mode === 'center') {
       centerSeed.lat = ll.lat;
@@ -896,7 +1011,7 @@
       recomputeAllTrajectories();
       drawAll();
     } else if (dragState.mode === 'seed') {
-      var cosSeed = Math.max(0.2, Math.cos(centerSeed.lat * Math.PI / 180));
+      var cosSeed = Math.max(0.2, Math.cos(centerSeed.lat * DEG2RAD));
       seedOffsets[dragState.seedIdx].dyDeg = ll.lat - centerSeed.lat;
       seedOffsets[dragState.seedIdx].dxDeg = (ll.lon - centerSeed.lon) * cosSeed;
       recomputeAllTrajectories();
@@ -908,12 +1023,17 @@
 
   canvas.addEventListener('wheel', function (e) {
     e.preventDefault();
-    view.scale = Math.max(4, Math.min(130, view.scale * (e.deltaY < 0 ? 1.18 : 1 / 1.18)));
+    // Zoom anchored cleanly around mouse cursor in Web Mercator
+    var before = unproject(e.clientX, e.clientY);
+    view.scale = Math.max(3.5, Math.min(130, view.scale * (e.deltaY < 0 ? 1.18 : 1 / 1.18)));
+    var after = unproject(e.clientX, e.clientY);
+    view.lon += (before.lon - after.lon);
+    view.lat = Math.max(-75, Math.min(78, invMercY(mercY(view.lat) + (mercY(before.lat) - mercY(after.lat)))));
     drawAll();
   }, { passive: false });
 
   document.getElementById('zoomInBtn').onclick = function () { view.scale = Math.min(130, view.scale * 1.3); drawAll(); };
-  document.getElementById('zoomOutBtn').onclick = function () { view.scale = Math.max(4, view.scale / 1.3); drawAll(); };
+  document.getElementById('zoomOutBtn').onclick = function () { view.scale = Math.max(3.5, view.scale / 1.3); drawAll(); };
 
   function resizeCanvas() {
     canvas.width = window.innerWidth;
@@ -926,7 +1046,6 @@
   var fetchBtn = document.getElementById('fetchBtn');
   var modelSelect = document.getElementById('modelSelect');
   var levelSelect = document.getElementById('levelSelect');
-  var domainSize = document.getElementById('domainSize');
   var timeSlider = document.getElementById('timeSlider');
   var playBtn = document.getElementById('playBtn');
   var nowBtn = document.getElementById('nowBtn');
@@ -989,12 +1108,6 @@
   bindLayerToggle('btnBarbs', function () { return showWindBarbs; }, function (v) { showWindBarbs = v; });
   bindLayerToggle('btnPaths', function () { return showPaths; }, function (v) { showPaths = v; });
 
-  domainSize.onchange = function () {
-    fetchBtn.textContent = domainSize.value === 'basin'
-      ? 'Reload Full Moisture Basin'
-      : 'Fetch Custom Domain Here';
-  };
-
   centerParcelBtn.onclick = function () { placeParcelAtMapCenter(); };
 
   nowBtn.onclick = function () {
@@ -1025,44 +1138,16 @@
     }
   };
 
-  // Remembers last custom center/span so changing pressure levels preserves the active domain
-  var lastCustomRequest = { centerLat: 36.5, centerLon: -100.0, spanLat: 32, spanLon: 42, nLat: 19, nLon: 25 };
-
-  async function loadModel(opts) {
-    var mode = opts.mode; // 'basin' | 'custom'
-    var keepExistingAnchor = !!opts.keepExistingAnchor;
+  async function loadModel(keepExistingAnchor) {
     var modelId = modelSelect.value;
     var level = levelSelect.value;
 
-    var fetchOpts = { modelId: modelId, level: level };
-    if (mode === 'basin') {
-      fetchOpts.useBasinPreset = true;
-      activeDomainMode = 'basin';
-    } else {
-      activeDomainMode = 'custom';
-      if (!keepExistingAnchor) {
-        var spanVal = parseFloat(domainSize.value) || 32;
-        lastCustomRequest = {
-          centerLat: view.lat,
-          centerLon: view.lon,
-          spanLat: spanVal,
-          spanLon: Math.round(spanVal * 1.32),
-          nLat: spanVal <= 20 ? 21 : 19,
-          nLon: spanVal <= 20 ? 27 : 25
-        };
-      }
-      Object.assign(fetchOpts, lastCustomRequest);
-    }
-
     fetchBtn.disabled = true;
-    var scopeDesc = fetchOpts.useBasinPreset
-      ? 'Moisture Basin (10°S–65°N, 165°W–45°W)'
-      : (fetchOpts.spanLat + '°×' + fetchOpts.spanLon + '° Centered');
     timeReadout.textContent = 'Fetching ' + modelId.toUpperCase() + ' ' + level + '...';
-    statusBox.innerHTML = 'Loading <b>' + modelId.toUpperCase() + ' ' + level + '</b> — ' + scopeDesc + '...';
+    statusBox.innerHTML = 'Loading <b>' + modelId.toUpperCase() + ' ' + level + '</b> — Moisture Basin (10°S–65°N, 165°W–45°W)...';
 
     try {
-      var d = await Engine.fetchModelDomain(fetchOpts, log, function (done, total) {
+      var d = await Engine.fetchModelDomain({ modelId: modelId, level: level }, log, function (done, total) {
         timeReadout.textContent = 'Fetching ' + modelId.toUpperCase() + ' (' + done + '/' + total + ' batches)...';
       });
 
@@ -1070,11 +1155,7 @@
       cachedRasterKey = '';
 
       if (!keepExistingAnchor) {
-        if (d.useBasinPreset) {
-          centerSeed = { lat: 36.5, lon: -100.0 };
-        } else {
-          centerSeed = { lat: fetchOpts.centerLat, lon: fetchOpts.centerLon };
-        }
+        centerSeed = { lat: 36.5, lon: -100.0 };
         anchorTIdx = d.nowIdx;
         currentTIdx = d.nowIdx;
         initCircularOffsets(defaultCircleRadiusDeg());
@@ -1097,7 +1178,7 @@
 
       log(d.modelName + ' ' + level + ' (' + d.nLat + '×' + d.nLon + ' nodes, ' + d.times.length + ' hrs) ready.', 'log-ok');
       statusBox.innerHTML = 'Loaded <b>' + d.modelName + ' ' + level + '</b> (' + d.domainLabel +
-        '). Pan &amp; click <b>⊕ Map Center (at t)</b> to re-anchor at any timestamp!';
+        '). Toggle <b>Traj Paths</b> or click <b>⊕ Map Center (at t)</b> to re-anchor!';
     } catch (err) {
       var msg = err && err.message ? err.message : String(err);
       log('Fetch error: ' + msg, 'log-err');
@@ -1109,16 +1190,9 @@
     }
   }
 
-  fetchBtn.onclick = function () {
-    var requestedMode = domainSize.value === 'basin' ? 'basin' : 'custom';
-    loadModel({ mode: requestedMode, keepExistingAnchor: false });
-  };
-  levelSelect.onchange = function () {
-    loadModel({ mode: activeDomainMode, keepExistingAnchor: true });
-  };
-  modelSelect.onchange = function () {
-    loadModel({ mode: activeDomainMode, keepExistingAnchor: true });
-  };
+  fetchBtn.onclick = function () { loadModel(true); };
+  levelSelect.onchange = function () { loadModel(true); };
+  modelSelect.onchange = function () { loadModel(true); };
 
   // Boot sequence: auto-load 10°S–65°N, 165°W–45°W Moisture-Source Basin
   resizeCanvas();
@@ -1129,5 +1203,5 @@
       drawAll();
     }
   });
-  loadModel({ mode: 'basin', keepExistingAnchor: false });
+  loadModel(false);
 })();
