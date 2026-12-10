@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Model Tracers — 3D Atmospheric Trajectory &amp; Synoptic Lab</title>
+  <title>Model Tracers — Atmospheric Trajectory &amp; Synoptic Lab</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -24,21 +24,20 @@
   <div class="panel-header">
     <h1>Model Tracers</h1>
     <div class="header-btns">
-      <button id="unitBtn" class="mini-btn" title="Toggle Temperature Units">°F</button>
-      <button id="toggleLogsBtn" class="mini-btn">Logs</button>
+      <button id="unitBtn" class="mini-btn" title="Toggle Temperature Units (°F / °C)">°F</button>
     </div>
   </div>
-  <div class="subtitle">3D Petterssen (RK2) trajectories, convective lofting &amp; synoptic diagnostics (-7d to +7d).</div>
+  <div class="subtitle">Interactive GFS air-parcel trajectories &amp; synoptic weather analysis (-7d hindcast to +7d forecast).</div>
 
   <div class="row">
     <label for="modelSelect">Forecast Model</label>
     <select id="modelSelect">
-      <option value="gfs" selected>NOAA GFS (Global / 3D Column)</option>
+      <option value="gfs" selected>NOAA GFS (Global)</option>
     </select>
   </div>
 
-  <div class="row">
-    <label for="levelSelect">Map &amp; Seed Level</label>
+  <div class="row" style="margin-bottom:4px;">
+    <label for="levelSelect">Analysis Level</label>
     <select id="levelSelect">
       <option value="10m">10 m Surface (+2m Td / 500z)</option>
       <option value="850hPa">850 hPa (~1.5 km)</option>
@@ -48,16 +47,17 @@
     </select>
   </div>
 
-  <button id="fetchBtn" class="primary" title="Check Pages 6-hour snapshot cache for a newer GFS run">Sync Latest GFS Run</button>
-
-  <div class="sec-title">Shaded Parameter (Click On / Off)</div>
+  <div class="sec-title">Shaded Map Layer <span class="sec-sub">(click to toggle)</span></div>
   <div class="chip-grid" id="shadedChips">
-    <button class="chip active" data-field="td">Dewpoint</button>
-    <button class="chip" data-field="pwat">PWAT</button>
-    <button class="chip" data-field="temp">Temp</button>
-    <button class="chip" data-field="rh">RH %</button>
-    <button class="chip" data-field="wspd">Wind</button>
-    <button class="chip" data-field="prcp">Precip</button>
+    <button type="button" class="chip active" data-field="td"><span>Dewpoint</span></button>
+    <button type="button" class="chip" data-field="pwat">
+      <span>PWAT</span>
+      <span class="info-icon" tabindex="0" role="button" aria-label="About PWAT" data-tip="Precipitable Water (mm): Total water vapor integrated across the entire vertical column. High values (40–65+ mm) highlight atmospheric rivers and deep tropical moisture plumes.">i</span>
+    </button>
+    <button type="button" class="chip" data-field="temp"><span>Temp</span></button>
+    <button type="button" class="chip" data-field="rh"><span>RH %</span></button>
+    <button type="button" class="chip" data-field="wspd"><span>Wind</span></button>
+    <button type="button" class="chip" data-field="prcp"><span>Precip</span></button>
   </div>
 
   <div id="colorbarWrap" class="colorbar-wrap open">
@@ -66,34 +66,60 @@
     <div class="cb-ticks" id="cbTicks"></div>
   </div>
 
-  <div class="sec-title">Contours &amp; Vector Overlays</div>
+  <div class="sec-title">Map Overlays</div>
   <div class="chip-grid">
-    <button id="btnHeight" class="chip layer-on">Height (dam)</button>
-    <button id="btnMslp" class="chip">MSLP (hPa)</button>
-    <button id="btnBarbs" class="chip layer-on">Wind Barbs</button>
-    <button id="btnPaths" class="chip">Traj Paths</button>
+    <button type="button" id="btnHeight" class="chip layer-on">
+      <span>Height (dam)</span>
+      <span class="info-icon" tabindex="0" role="button" aria-label="About Geopotential Height" data-tip="Geopotential Height (decameters, 1 dam = 10 m): Altitude of the selected pressure surface (shows 500 hPa when on 10 m Surface). Upper-level winds flow roughly parallel to height contours around troughs and ridges.">i</span>
+    </button>
+    <button type="button" id="btnMslp" class="chip">
+      <span>MSLP (hPa)</span>
+      <span class="info-icon" tabindex="0" role="button" aria-label="About MSLP" data-tip="Mean Sea Level Pressure (hPa / mb): Surface barometric pressure reduced to sea level, identifying high-pressure ridges (H), surface cyclones (L), and frontal troughs.">i</span>
+    </button>
+    <button type="button" id="btnBarbs" class="chip layer-on"><span>Wind Barbs</span></button>
   </div>
 
-  <div class="sec-title">3D Parcel Physics &amp; Meteogram</div>
-  <div class="row" style="margin-bottom:6px;">
-    <button id="btnVertical3D" class="chip layer-on" title="Integrate 3D vertical motion (omega) across pressure levels">3D Vertical: ON</button>
-    <button id="btnConvection" class="chip" title="Toggle moist convective updraft parameterization (CAPE + precip + RH trigger)">Convection: OFF</button>
+  <div class="sec-title">Parcel Tracer</div>
+  <div class="row" style="margin-bottom:5px;">
+    <button type="button" id="resetParcelBtn" class="green-btn" style="flex:1.15; padding:7px;" disabled title="Place a fresh circular parcel at the current map center anchored at slider time t">Reset Parcel</button>
+    <button type="button" id="btnPaths" class="chip" style="flex:1; padding:7px;">
+      <span>Traj Paths</span>
+      <span class="info-icon" tabindex="0" role="button" aria-label="About Trajectory Paths" data-tip="Trajectory Paths: Draws the full backward inflow path (purple dashed, prior to seed time t₀) and forward outflow path (orange solid, after t₀) computed via 2nd-order Petterssen (RK2) wind integration.">i</span>
+    </button>
   </div>
-  <div class="row" style="margin-bottom:6px;">
-    <button id="centerParcelBtn" class="green-btn" style="flex:1.15; padding:7px;" disabled title="Place a fresh circular parcel cluster at map center anchored at slider time t and current level">⊕ Map Center (at t)</button>
-    <button id="toggleMeteoBtn" class="meteo-btn" style="flex:1; padding:7px;" disabled title="Show or hide the interactive along-parcel meteogram">📈 Meteogram</button>
+  <div class="parcel-hint">Drag the green parcel on the map to move it; zoom in and drag rim dots to reshape.</div>
+
+  <div class="exp-box">
+    <div class="exp-header">
+      <span>Experimental Features</span>
+      <span class="exp-pill">BETA</span>
+    </div>
+    <div class="chip-grid" style="margin-bottom:6px;">
+      <button type="button" id="btnVertical3D" class="chip">
+        <span id="lblVertical3D">3D Vertical: OFF</span>
+        <span class="info-icon" tabindex="0" role="button" aria-label="About 3D Vertical Motion" data-tip="3D Vertical Motion: Integrates kinematic vertical pressure velocity (ω, derived from multi-level wind divergence continuity) so parcels ascend and descend across pressure levels instead of remaining on a constant level.">i</span>
+      </button>
+      <button type="button" id="btnConvection" class="chip">
+        <span id="lblConvection">Convection: OFF</span>
+        <span class="info-icon" tabindex="0" role="button" aria-label="About Convection Parameterization" data-tip="Convective Updraft Parameterization: When enabled (activates 3D mode), low-to-mid-level parcels entering active rainfall (≥0.35 mm/hr), positive CAPE (≥140 J/kg), and moist air (RH ≥70%) undergo rapid buoyant ascent into upper-level anvil outflow.">i</span>
+      </button>
+    </div>
+    <button type="button" id="toggleMeteoBtn" class="meteo-btn" style="width:100%; padding:6.5px 8px;" disabled>
+      <span id="lblMeteoBtn">📈 Meteogram: OFF</span>
+      <span class="info-icon" tabindex="0" role="button" aria-label="About Parcel Meteogram" data-tip="Along-Parcel Meteogram: Opens a movable, resizable time-series chart tracking a selected parcel's pressure/altitude, temperature, dewpoint, wind speed, rainfall, and travel distance.">i</span>
+    </button>
   </div>
 
-  <div id="statusBox" class="status">Initializing Model Tracers...</div>
-  <div id="logBox" class="log-box"></div>
+  <div id="statusBox" class="status">Loading GFS moisture basin...</div>
 </div>
 
-<!-- Interactive Along-Parcel 3D Meteogram Drawer -->
+<!-- Movable & Resizable Along-Parcel Meteogram Window (Closed by Default) -->
 <div id="meteogramPanel" class="meteogram-panel">
-  <div class="meteo-toolbar">
+  <div id="meteoDragBar" class="meteo-toolbar" title="Drag header to move window">
     <div class="meteo-left">
+      <span class="meteo-grip" aria-hidden="true">⠿</span>
       <span class="meteo-title">Parcel Meteogram</span>
-      <select id="parcelSelect" title="Select which parcel in the cluster to inspect (or click any parcel dot on the map)"></select>
+      <select id="parcelSelect" title="Select which parcel point to plot (or click a parcel dot on the map while open)"></select>
       <select id="meteoModeSelect" title="Choose bottom chart track variables">
         <option value="thermo" selected>Track 2: T / Td &amp; Precip</option>
         <option value="kinematic">Track 2: Speed (kt) &amp; Distance (km)</option>
@@ -103,32 +129,42 @@
     <div class="meteo-right">
       <span class="meteo-lbl">Window:</span>
       <div class="win-group" id="meteoWinGroup">
-        <button class="mini-chip" data-hrs="24">±24h</button>
-        <button class="mini-chip" data-hrs="48">±48h</button>
-        <button class="mini-chip active" data-hrs="72">±72h</button>
-        <button class="mini-chip" data-hrs="168">±7d</button>
-        <button class="mini-chip" data-hrs="336">14d</button>
+        <button type="button" class="mini-chip" data-hrs="24">±24h</button>
+        <button type="button" class="mini-chip" data-hrs="48">±48h</button>
+        <button type="button" class="mini-chip active" data-hrs="72">±72h</button>
+        <button type="button" class="mini-chip" data-hrs="168">±7d</button>
+        <button type="button" class="mini-chip" data-hrs="336">14d</button>
       </div>
-      <select id="meteoCenterMode" class="mini-select" title="Anchor temporal zoom window around Seed t0 or Follow Active Slider t">
+      <select id="meteoCenterMode" class="mini-select" title="Center zoom window around Seed t₀ or Follow Active Slider t">
         <option value="seed" selected>Around Seed t₀</option>
         <option value="active">Follow Slider t</option>
       </select>
-      <button id="meteoConvBtn" class="mini-chip conv-chip" title="Toggle convective updraft parameterization">⚡ Conv: OFF</button>
-      <button id="closeMeteoBtn" class="mini-btn" title="Hide Meteogram">✕</button>
+      <button type="button" id="meteoConvBtn" class="mini-chip conv-chip" title="Toggle convective updraft parameterization">⚡ Conv: OFF</button>
+      <button type="button" id="closeMeteoBtn" class="mini-btn" title="Close Meteogram">✕</button>
     </div>
   </div>
 
-  <div id="meteoReadout" class="meteo-readout">Click any parcel on the map or scrub the timeline to inspect vertical &amp; horizontal trajectory state.</div>
-  <canvas id="meteoCanvas" width="840" height="215"></canvas>
+  <div id="meteoReadout" class="meteo-readout">Scrub the timeline or hover over the chart to inspect parcel trajectory state.</div>
+
+  <div class="meteo-canvas-wrap">
+    <canvas id="meteoCanvas" width="840" height="215"></canvas>
+  </div>
+
+  <!-- Multi-Edge & Corner Resize Handles -->
+  <div class="meteo-resize-handle resize-e" data-dir="e"></div>
+  <div class="meteo-resize-handle resize-w" data-dir="w"></div>
+  <div class="meteo-resize-handle resize-s" data-dir="s"></div>
+  <div class="meteo-resize-handle resize-sw" data-dir="sw"></div>
+  <div class="meteo-resize-handle resize-se" data-dir="se" title="Drag corner to resize"></div>
 </div>
 
 <div class="timeline-panel">
   <div class="time-header">
     <div class="time-btns">
-      <button id="playBtn" disabled style="width:66px;">▶ Play</button>
-      <button id="nowBtn" disabled title="Jump slider to Present (Now)">Now</button>
-      <button id="seedTimeBtn" disabled title="Jump slider to current Parcel Seed Time">Go to Seed t₀</button>
-      <span id="timeReadout" class="time-readout">Checking GFS cache...</span>
+      <button type="button" id="playBtn" disabled style="width:66px;">▶ Play</button>
+      <button type="button" id="nowBtn" disabled title="Jump slider to Present (Now)">Now</button>
+      <button type="button" id="seedTimeBtn" disabled title="Jump slider to Parcel Seed Time (t₀)">Seed t₀</button>
+      <span id="timeReadout" class="time-readout">Loading GFS...</span>
     </div>
     <div class="badges">
       <span id="runBadge" class="badge" title="Active GFS cycle &amp; data source">Run: --</span>
@@ -144,13 +180,16 @@
   </div>
 
   <div class="legend">
-    <span><i class="dot" style="background:#38bdf8; border:1px solid #fff;"></i>Seed Handle (t₀)</span>
-    <span><i class="dot" style="background:#facc15; border:1px solid #fff;"></i>Selected Parcel</span>
+    <span><i class="dot" style="background:#22c55e;"></i>Green Parcel (Drag to Move)</span>
+    <span><i class="dot" style="background:#38bdf8; border:1px solid #fff;"></i>Seed Origin (t₀)</span>
     <span><i class="dot" style="background:#a855f7;"></i>Backward (&lt; t₀)</span>
     <span><i class="dot" style="background:#fb923c;"></i>Forward (&gt; t₀)</span>
-    <span><i class="dot" style="background:#22c55e;"></i>Parcel Ring (t)</span>
+    <span style="color:#cbd5e1;">— Contours: Geopotential Height (dam)</span>
   </div>
 </div>
+
+<!-- Global Viewport-Clamped Info Popover -->
+<div id="infoTooltip" class="info-tooltip" role="tooltip" aria-hidden="true"></div>
 
 <script src="./engine.js"></script>
 <script src="./app.js"></script>
