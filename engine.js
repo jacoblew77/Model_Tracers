@@ -1,6 +1,6 @@
 /**
- * Model Tracers — Rectangular Basin Fetcher, 429 Concurrency Queue,
- * Separable Bicubic Interpolation, RK2 Trajectory Physics & Contour Engine
+ * Model Tracers — Moisture Basin Fetcher, 429 Concurrency Queue,
+ * Mercator-Aligned Monotonic Bicubic Interpolation, RK2 Trajectory Physics & Contour Engine
  */
 (function (global) {
   'use strict';
@@ -10,15 +10,15 @@
   var BASEMAP_CACHE_NAME = 'model-tracers-ne50m-v1';
   var BASEMAP_CACHE_KEY = 'https://model-tracers.local/ne50m-v1.json';
 
-  // Default Pan-American / Tropics-to-Midlatitudes Moisture-Source Basin
+  // Fixed Pan-American / Tropics-to-Midlatitudes Moisture-Source Domain
   var MOISTURE_BASIN_PRESET = {
     minLat: -10,
     maxLat: 65,
     minLon: -165,
     maxLon: -45,
-    nLat: 21, // 3.75° lat spacing
-    nLon: 29, // ~4.29° lon spacing (609 nodes total)
-    label: 'Pan-American Moisture Basin'
+    nLat: 25, // 3.125° lat spacing
+    nLon: 33, // 3.75° lon spacing (825 nodes total)
+    label: 'Moisture Basin (10°S–65°N, 165°W–45°W)'
   };
 
   // Extensible Model Registry (ready for HRRR, NAM, ECMWF IFS, ICON, etc.)
@@ -70,7 +70,6 @@
     }
   }
 
-  // Controlled concurrency queue so 600+ point multi-batch fetches avoid burst 429s
   async function fetchBatchesControlled(urls, concurrency, staggerMs, onProgress, onLog) {
     var results = new Array(urls.length);
     var nextIdx = 0;
@@ -210,7 +209,7 @@
     return compiled;
   }
 
-  // --- 2. RECTANGULAR MULTI-COORDINATE MODEL DOMAIN FETCHER ---
+  // --- 2. FIXED MOISTURE-BASIN MULTI-COORDINATE FETCHER ---
   function safeVal(arr, t, fallback) {
     if (!arr) return fallback;
     if (arr[t] !== null && arr[t] !== undefined) return arr[t];
@@ -223,26 +222,13 @@
     var level = opts.level || '700hPa';
     var isSurface = (level === '10m');
 
-    var minLat, maxLat, minLon, maxLon, nLat, nLon, domainLabel;
-    if (opts.useBasinPreset) {
-      minLat = MOISTURE_BASIN_PRESET.minLat;
-      maxLat = MOISTURE_BASIN_PRESET.maxLat;
-      minLon = MOISTURE_BASIN_PRESET.minLon;
-      maxLon = MOISTURE_BASIN_PRESET.maxLon;
-      nLat = MOISTURE_BASIN_PRESET.nLat;
-      nLon = MOISTURE_BASIN_PRESET.nLon;
-      domainLabel = MOISTURE_BASIN_PRESET.label;
-    } else {
-      var spanLat = opts.spanLat || 32;
-      var spanLon = opts.spanLon || Math.round(spanLat * 1.32);
-      nLat = opts.nLat || 19;
-      nLon = opts.nLon || 25;
-      minLat = Math.max(-80, Math.round((opts.centerLat - spanLat / 2) * 100) / 100);
-      maxLat = Math.min(80, Math.round((opts.centerLat + spanLat / 2) * 100) / 100);
-      minLon = Math.max(-179.5, Math.round((opts.centerLon - spanLon / 2) * 100) / 100);
-      maxLon = Math.min(179.5, Math.round((opts.centerLon + spanLon / 2) * 100) / 100);
-      domainLabel = Math.round(maxLat - minLat) + '°×' + Math.round(maxLon - minLon) + '° Custom Domain';
-    }
+    var minLat = MOISTURE_BASIN_PRESET.minLat;
+    var maxLat = MOISTURE_BASIN_PRESET.maxLat;
+    var minLon = MOISTURE_BASIN_PRESET.minLon;
+    var maxLon = MOISTURE_BASIN_PRESET.maxLon;
+    var nLat = MOISTURE_BASIN_PRESET.nLat;
+    var nLon = MOISTURE_BASIN_PRESET.nLon;
+    var domainLabel = MOISTURE_BASIN_PRESET.label;
 
     var dLat = (maxLat - minLat) / (nLat - 1);
     var dLon = (maxLon - minLon) / (nLon - 1);
@@ -268,8 +254,8 @@
     var varList = [spdVar, dirVar, ghVar, 'pressure_msl', tempVar, rhVar, 'precipitation'];
     if (isSurface) varList.push('dew_point_2m');
 
-    // Batch into 51-coordinate requests (~12 batches for 609 basin nodes)
-    var batchSize = 51;
+    // Batch 825 nodes into 15 clean 55-point requests
+    var batchSize = 55;
     var urls = [];
     for (var k = 0; k < reqLats.length; k += batchSize) {
       var bLat = reqLats.slice(k, k + batchSize).join(',');
@@ -289,7 +275,7 @@
         ' (' + nLat + '×' + nLon + ' = ' + reqLats.length + ' pts in ' + urls.length + ' batches)...');
     }
 
-    var batchResults = await fetchBatchesControlled(urls, 3, 130, onProgress, onLog);
+    var batchResults = await fetchBatchesControlled(urls, 3, 135, onProgress, onLog);
 
     var flatResults = [];
     batchResults.forEach(function (res) {
@@ -367,7 +353,6 @@
       modelId: modelCfg.id,
       modelName: modelCfg.name,
       domainLabel: domainLabel,
-      useBasinPreset: !!opts.useBasinPreset,
       minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon,
       dLat: dLat, dLon: dLon, nLat: nLat, nLon: nLon,
       level: level, ghLevel: ghLevel,
@@ -376,10 +361,17 @@
     };
   }
 
-  // --- 3. INTERPOLATION (BILINEAR FOR TRAJECTORIES, BICUBIC FOR SHADING/INSPECTOR) ---
-  function catmullRom(p0, p1, p2, p3, t) {
+  // --- 3. INTERPOLATION (BILINEAR FOR TRAJECTORIES, MERCATOR-EXACT BICUBIC FOR SHADING) ---
+  function catmullRom(p0, p1, p2, p3, t, monotonic) {
     var t2 = t * t, t3 = t2 * t;
-    return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+    var val = 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+    if (monotonic) {
+      var lo = p1 < p2 ? p1 : p2;
+      var hi = p1 > p2 ? p1 : p2;
+      if (val < lo) val = lo;
+      else if (val > hi) val = hi;
+    }
+    return val;
   }
 
   function bilerpField(wf, arr, lat, lon, tFloat) {
@@ -404,7 +396,7 @@
     return wt === 0 ? slice(t0) : ((1 - wt) * slice(t0) + wt * slice(t0 + 1));
   }
 
-  function bicubicField(wf, arr, lat, lon, tIdx, clampMin, clampMax) {
+  function bicubicField(wf, arr, lat, lon, tIdx, clampMin, clampMax, monotonic) {
     if (!wf || lat < wf.minLat || lat > wf.maxLat || lon < wf.minLon || lon > wf.maxLon) return null;
     var nLat = wf.nLat, nLon = wf.nLon, numT = wf.times.length;
     var fy = (lat - wf.minLat) / wf.dLat;
@@ -424,22 +416,28 @@
         arr[(b + j1) * numT + tIdx],
         arr[(b + j2) * numT + tIdx],
         arr[(b + j3) * numT + tIdx],
-        tx
+        tx,
+        monotonic
       );
     }
 
-    var val = catmullRom(rowEval(i0), rowEval(i1), rowEval(i2), rowEval(i3), ty);
+    var val = catmullRom(rowEval(i0), rowEval(i1), rowEval(i2), rowEval(i3), ty, monotonic);
     if (clampMin !== undefined && clampMin !== null && val < clampMin) val = clampMin;
     if (clampMax !== undefined && clampMax !== null && val > clampMax) val = clampMax;
     return val;
   }
 
-  // Reusable scratch buffers for 2-pass separable Catmull-Rom raster upsampling
+  // Scratch buffers for 2-pass separable bicubic raster resampling
   var scratchHoriz = new Float32Array(0);
   var scratchJ0 = new Int32Array(0), scratchJ1 = new Int32Array(0), scratchJ2 = new Int32Array(0), scratchJ3 = new Int32Array(0);
   var scratchWx0 = new Float32Array(0), scratchWx1 = new Float32Array(0), scratchWx2 = new Float32Array(0), scratchWx3 = new Float32Array(0);
 
-  function sampleRasterBicubic(wf, fieldArr, tIdx, visBounds, outW, outH, clampMin, clampMax, outBuf) {
+  /**
+   * Resamples fieldArr onto an outW x outH raster where longitudes span visBounds.[minLon..maxLon]
+   * linearly and each pixel row py uses exact Mercator latitude rowLats[py].
+   * When monotonic=true (used for precipitation & RH), overshoots/ringing halos are suppressed.
+   */
+  function sampleRasterBicubic(wf, fieldArr, tIdx, visBounds, rowLats, outW, outH, clampMin, clampMax, monotonic, outBuf) {
     var nLat = wf.nLat, nLon = wf.nLon, numT = wf.times.length;
 
     if (scratchHoriz.length < nLat * outW) scratchHoriz = new Float32Array(nLat * outW);
@@ -478,17 +476,23 @@
         var v1 = fieldArr[(rBase + scratchJ1[x]) * numT + tIdx];
         var v2 = fieldArr[(rBase + scratchJ2[x]) * numT + tIdx];
         var v3 = fieldArr[(rBase + scratchJ3[x]) * numT + tIdx];
-        scratchHoriz[hBase + x] = scratchWx0[x] * v0 + scratchWx1[x] * v1 + scratchWx2[x] * v2 + scratchWx3[x] * v3;
+        var hVal = scratchWx0[x] * v0 + scratchWx1[x] * v1 + scratchWx2[x] * v2 + scratchWx3[x] * v3;
+        if (monotonic) {
+          var hLo = v1 < v2 ? v1 : v2;
+          var hHi = v1 > v2 ? v1 : v2;
+          if (hVal < hLo) hVal = hLo;
+          else if (hVal > hHi) hVal = hHi;
+        }
+        scratchHoriz[hBase + x] = hVal;
       }
     }
 
-    // Pass 2: Vertical cubic resampling from North (py=0) to South (py=outH-1)
-    var latSpan = visBounds.maxLat - visBounds.minLat;
+    // Pass 2: Vertical cubic resampling at exact Web Mercator row latitudes
     var hasMin = (clampMin !== undefined && clampMin !== null);
     var hasMax = (clampMax !== undefined && clampMax !== null);
 
     for (var py = 0; py < outH; py++) {
-      var lat = visBounds.maxLat - (py / (outH - 1)) * latSpan;
+      var lat = rowLats[py];
       var fy = Math.max(0, Math.min(nLat - 1, (lat - wf.minLat) / wf.dLat));
       var i1 = Math.min(nLat - 2, Math.max(0, Math.floor(fy)));
       var ty = fy - i1;
@@ -506,8 +510,17 @@
       var outBase = py * outW;
 
       for (var c = 0; c < outW; c++) {
-        var val = wy0 * scratchHoriz[row0 + c] + wy1 * scratchHoriz[row1 + c] +
-                  wy2 * scratchHoriz[row2 + c] + wy3 * scratchHoriz[row3 + c];
+        var s0 = scratchHoriz[row0 + c];
+        var s1 = scratchHoriz[row1 + c];
+        var s2 = scratchHoriz[row2 + c];
+        var s3 = scratchHoriz[row3 + c];
+        var val = wy0 * s0 + wy1 * s1 + wy2 * s2 + wy3 * s3;
+        if (monotonic) {
+          var vLo = s1 < s2 ? s1 : s2;
+          var vHi = s1 > s2 ? s1 : s2;
+          if (val < vLo) val = vLo;
+          else if (val > vHi) val = vHi;
+        }
         if (hasMin && val < clampMin) val = clampMin;
         if (hasMax && val > clampMax) val = clampMax;
         outBuf[outBase + c] = val;
@@ -610,12 +623,12 @@
         var tx = fx - j1;
         var j0 = Math.max(0, j1 - 1), j2 = Math.min(nLon - 1, j1 + 1), j3 = Math.min(nLon - 1, j1 + 2);
 
-        var col0 = catmullRom(raw2D[i0][j0], raw2D[i0][j1], raw2D[i0][j2], raw2D[i0][j3], tx);
-        var col1 = catmullRom(raw2D[i1][j0], raw2D[i1][j1], raw2D[i1][j2], raw2D[i1][j3], tx);
-        var col2 = catmullRom(raw2D[i2][j0], raw2D[i2][j1], raw2D[i2][j2], raw2D[i2][j3], tx);
-        var col3 = catmullRom(raw2D[i3][j0], raw2D[i3][j1], raw2D[i3][j2], raw2D[i3][j3], tx);
+        var col0 = catmullRom(raw2D[i0][j0], raw2D[i0][j1], raw2D[i0][j2], raw2D[i0][j3], tx, false);
+        var col1 = catmullRom(raw2D[i1][j0], raw2D[i1][j1], raw2D[i1][j2], raw2D[i1][j3], tx, false);
+        var col2 = catmullRom(raw2D[i2][j0], raw2D[i2][j1], raw2D[i2][j2], raw2D[i2][j3], tx, false);
+        var col3 = catmullRom(raw2D[i3][j0], raw2D[i3][j1], raw2D[i3][j2], raw2D[i3][j3], tx, false);
 
-        var val = catmullRom(col0, col1, col2, col3, ty);
+        var val = catmullRom(col0, col1, col2, col3, ty, false);
         outRow[sc] = val;
         if (val < minV) minV = val;
         if (val > maxV) maxV = val;
