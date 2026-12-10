@@ -5,7 +5,7 @@ on:
     branches: [main]
   schedule:
     # Runs ~4h35m after NOAA GFS 00Z, 06Z, 12Z, and 18Z cycle initializations
-    - cron: '38 4,10,16,22 * * *'
+    - cron: '35 4,10,16,22 * * *'
   workflow_dispatch:
     inputs:
       force_rebuild:
@@ -17,30 +17,24 @@ on:
           - 'false'
           - 'true'
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
 concurrency:
   group: 'pages-gfs-deploy'
   cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      pages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Configure GitHub Pages
         id: pages
@@ -54,10 +48,23 @@ jobs:
         run: node .github/scripts/build-gfs-cache.mjs
 
       - name: Upload Pages artifact (zero Git history commits)
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: ./_site
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wait for GitHub artifact index propagation
+        run: sleep 10
+
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
