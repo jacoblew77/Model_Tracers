@@ -48,17 +48,7 @@
     </select>
   </div>
 
-  <div class="row">
-    <label for="domainSize">Fetch Scope</label>
-    <select id="domainSize">
-      <option value="20">20° × 26° Centered (~1.0° High-Res)</option>
-      <option value="32" selected>32° × 42° Centered (~1.6° Synoptic)</option>
-      <option value="48">48° × 64° Centered (~2.4° Continental)</option>
-      <option value="basin">Moisture Basin (10°S–65°N, 165°W–45°W)</option>
-    </select>
-  </div>
-
-  <button id="fetchBtn" class="primary">Fetch Custom Domain Here</button>
+  <button id="fetchBtn" class="primary">Refresh Moisture Basin Data</button>
 
   <div class="sec-title">Shaded Parameter (Click On / Off)</div>
   <div class="chip-grid" id="shadedChips">
@@ -80,7 +70,7 @@
     <button id="btnHeight" class="chip layer-on">Height (dam)</button>
     <button id="btnMslp" class="chip">MSLP (hPa)</button>
     <button id="btnBarbs" class="chip layer-on">Wind Barbs</button>
-    <button id="btnPaths" class="chip layer-on">Traj Paths</button>
+    <button id="btnPaths" class="chip">Traj Paths</button>
   </div>
 
   <div class="sec-title">Parcel Cluster (Time Anchor)</div>
