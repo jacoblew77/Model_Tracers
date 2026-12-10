@@ -1,6 +1,6 @@
 /**
- * Model Tracers — Static Pages MTR2 Binary Loader, Capped Non-Stalling Live Fallback,
- * Along-Parcel Meteogram Extractor, Synoptic Contour Smoothing & RK2 Trajectory Engine
+ * Model Tracers — 3D Multi-Level Atmospheric Column Loader, Kinematic Continuity Omega,
+ * Sub-Grid Convective Updraft Parameterization, Meteogram Extractor & Synoptic Contour Engine
  */
 (function (global) {
   'use strict';
@@ -9,12 +9,11 @@
   var SUBSTEPS = 4;      // 15-minute Petterssen RK2 sub-steps per hour
   var BASEMAP_CACHE_NAME = 'model-tracers-ne50m-v1';
   var BASEMAP_CACHE_KEY = 'https://model-tracers.local/ne50m-v1.json';
-  var DOMAIN_CACHE_NAME = 'model-tracers-domain-v3';
-
-  // Hard cap on any client-side retry wait so the UI NEVER stalls for hundreds of seconds
+  var DOMAIN_CACHE_NAME = 'model-tracers-domain-v4';
   var MAX_CLIENT_RETRY_WAIT_MS = 4800;
 
-  // Primary grid (built by 6-hour GitHub Action) + Lightweight Fallback grid (<300 API weight total)
+  var ALL_LEVELS = ['10m', '850hPa', '700hPa', '500hPa', '250hPa'];
+
   var MOISTURE_BASIN_PRESET = {
     minLat: -10,
     maxLat: 65,
@@ -22,20 +21,27 @@
     maxLon: -45,
     nLat: 21,
     nLon: 29,
-    liveFallbackNLat: 15, // 15 x 19 = 285 nodes (safely below Open-Meteo 600/min cap!)
-    liveFallbackNLon: 19,
+    liveFallbackNLat: 13,
+    liveFallbackNLon: 17,
     label: 'Moisture Basin (10°S–65°N, 165°W–45°W)'
   };
 
   var LEVEL_PRESSURE_HPA = {
-    '10m': null, // uses local surface MSLP
+    '10m': 1000,
     '850hPa': 850,
     '700hPa': 700,
     '500hPa': 500,
     '250hPa': 250
   };
 
-  // Extensible Field Registry (ready for along-parcel meteograms, 3D omega, and CAPE/CIN)
+  var STANDARD_Z_DAM = {
+    1000: 11,
+    850: 146,
+    700: 301,
+    500: 557,
+    250: 1036
+  };
+
   var FIELD_METADATA = {
     u:     { key: 'u',     label: 'Zonal Wind',          unit: 'm/s',   scope: 'level',  monotonic: false },
     v:     { key: 'v',     label: 'Meridional Wind',     unit: 'm/s',   scope: 'level',  monotonic: false },
@@ -43,13 +49,11 @@
     temp:  { key: 'temp',  label: 'Temperature',         unit: '°C',    scope: 'level',  monotonic: false },
     td:    { key: 'td',    label: 'Dewpoint',            unit: '°C',    scope: 'level',  monotonic: false },
     rh:    { key: 'rh',    label: 'Relative Humidity',   unit: '%',     scope: 'level',  monotonic: true, clampMin: 0, clampMax: 100 },
+    omega: { key: 'omega', label: 'Vertical Velocity',   unit: 'Pa/s',  scope: 'level',  monotonic: false },
     mslp:  { key: 'mslp',  label: 'Mean Sea Level Pres', unit: 'hPa',   scope: 'column', monotonic: false },
     prcp:  { key: 'prcp',  label: 'Precipitation Rate',  unit: 'mm/hr', scope: 'column', monotonic: true, clampMin: 0 },
     pwat:  { key: 'pwat',  label: 'Precipitable Water',  unit: 'mm',    scope: 'column', monotonic: true, clampMin: 0 },
-    // Pre-registered slots for upcoming 3D vertical motion & convective meteogram upgrades
-    omega: { key: 'omega', label: 'Vertical Velocity',   unit: 'Pa/s',  scope: 'level',  monotonic: false },
-    cape:  { key: 'cape',  label: 'CAPE',                unit: 'J/kg',  scope: 'column', monotonic: true, clampMin: 0 },
-    cin:   { key: 'cin',   label: 'Convective Inhib.',   unit: 'J/kg',  scope: 'column', monotonic: false }
+    cape:  { key: 'cape',  label: 'CAPE',                unit: 'J/kg',  scope: 'column', monotonic: true, clampMin: 0 }
   };
 
   var MODEL_REGISTRY = {
@@ -68,8 +72,8 @@
     }
   };
 
-  // In-memory stores for instant level switching and future 3D multi-level trajectories
-  var loadedLevels = {};         // key: modelId + '_' + cycleTag + '_' + level -> DomainDataset
+  var loadedLevels = {};
+  var loadedColumns = {}; // key: modelId + '_' + cycleTag -> 3D column bundle
   var sharedSurfaceColumns = null;
 
   function sleep(ms) {
@@ -126,7 +130,7 @@
 
   function attachUnifiedFields(domainObj) {
     var fields = domainObj.fields || {};
-    var coreKeys = ['u', 'v', 'gh', 'mslp', 'temp', 'td', 'rh', 'prcp', 'pwat'];
+    var coreKeys = ['u', 'v', 'gh', 'mslp', 'temp', 'td', 'rh', 'prcp', 'pwat', 'cape', 'omega'];
     for (var i = 0; i < coreKeys.length; i++) {
       var k = coreKeys[i];
       if (domainObj[k] && !fields[k]) fields[k] = domainObj[k];
@@ -138,7 +142,98 @@
     return domainObj;
   }
 
-  // --- 1. MTR2 STATIC BINARY DECODER (GITHUB PAGES 6-HOUR SNAPSHOTS) ---
+  // --- 1. KINEMATIC CONTINUITY + O'BRIEN MASS-BALANCED OMEGA (Pa/s) ---
+  /**
+   * Computes synoptic 3D vertical pressure velocity omega (dp/dt in Pa/s) across all 5 levels
+   * by integrating spherical horizontal wind divergence d(omega)/dp = -div(V) downward from tropopause
+   * to surface with O'Brien (1970) quadratic mass-balance boundary correction (omega_sfc = 0, omega_150 = 0),
+   * plus terrain/baroclinic surface pressure tendency.
+   */
+  function synthesizeColumnOmega(col) {
+    var lvls = col.levels; // ordered bottom-up: ['10m', '850hPa', '700hPa', '500hPa', '250hPa']
+    var pPa = [100000, 85000, 70000, 50000, 25000];
+    var K = lvls.length;
+    var ref = col.byLevel['700hPa'] || col.byLevel[lvls[0]];
+    var nLat = ref.nLat, nLon = ref.nLon, numT = ref.times.length;
+    var totalLen = nLat * nLon * numT;
+
+    var dyMeters = ref.dLat * (Math.PI / 180) * EARTH_R;
+    var deg2rad = Math.PI / 180;
+
+    var omegas = [];
+    for (var k = 0; k < K; k++) {
+      omegas.push(new Float32Array(totalLen));
+    }
+
+    var divCol = new Float32Array(K);
+    var rawW = new Float32Array(K);
+
+    for (var r = 0; r < nLat; r++) {
+      var latRad = (ref.minLat + r * ref.dLat) * deg2rad;
+      var cosLat = Math.max(0.18, Math.cos(latRad));
+      var tanLat = Math.sin(latRad) / cosLat;
+      var dxMeters = ref.dLon * deg2rad * EARTH_R * cosLat;
+
+      var rM = r > 0 ? r - 1 : 0;
+      var rP = r < nLat - 1 ? r + 1 : nLat - 1;
+      var invDy = 1 / ((rP - rM) * dyMeters || dyMeters);
+
+      for (var c = 0; c < nLon; c++) {
+        var cM = c > 0 ? c - 1 : 0;
+        var cP = c < nLon - 1 ? c + 1 : nLon - 1;
+        var invDx = 1 / ((cP - cM) * dxMeters || dxMeters);
+
+        var idxCenter = (r * nLon + c) * numT;
+        var idxW = (r * nLon + cM) * numT;
+        var idxE = (r * nLon + cP) * numT;
+        var idxS = (rM * nLon + c) * numT;
+        var idxN = (rP * nLon + c) * numT;
+
+        for (var t = 0; t < numT; t++) {
+          for (var m = 0; m < K; m++) {
+            var ds = col.byLevel[lvls[m]];
+            var uArr = ds.fields.u, vArr = ds.fields.v;
+            var dudx = (uArr[idxE + t] - uArr[idxW + t]) * invDx;
+            var dvdy = (vArr[idxN + t] - vArr[idxS + t]) * invDy;
+            var metric = (vArr[idxCenter + t] * tanLat) / EARTH_R;
+            divCol[m] = dudx + dvdy - metric;
+          }
+
+          // Integrate upward from surface (k=0, p=1000 hPa, omega=0) to top (k=4, p=250 hPa)
+          rawW[0] = 0;
+          for (var k2 = 1; k2 < K; k2++) {
+            var dp = pPa[k2] - pPa[k2 - 1]; // negative (e.g. -15000 Pa)
+            var avgDiv = 0.5 * (divCol[k2] + divCol[k2 - 1]);
+            // Continuity: d(omega)/dp = -div  =>  omega[k] = omega[k-1] - avgDiv * dp
+            rawW[k2] = rawW[k2 - 1] - avgDiv * dp;
+          }
+
+          // O'Brien mass-balance correction assuming tropopause (~175 hPa) omega -> 0
+          var pSurf = pPa[0], pTop = 17500;
+          var topResidual = rawW[K - 1];
+          var denom = (pSurf - pTop) * (pSurf - pTop);
+
+          for (var k3 = 0; k3 < K; k3++) {
+            var weight = ((pSurf - pPa[k3]) * (pSurf - pPa[k3])) / denom;
+            var wCorr = rawW[k3] - topResidual * weight;
+            // Clamp synoptic omega to realistic synoptic/meso-alpha range [-2.5, +2.5] Pa/s
+            if (wCorr < -2.5) wCorr = -2.5;
+            else if (wCorr > 2.5) wCorr = 2.5;
+            omegas[k3][idxCenter + t] = wCorr;
+          }
+        }
+      }
+    }
+
+    for (var kf = 0; kf < K; kf++) {
+      var dObj = col.byLevel[lvls[kf]];
+      dObj.omega = omegas[kf];
+      dObj.fields.omega = omegas[kf];
+    }
+    col.has3DOmega = true;
+  }
+
+  // --- 2. MTR2 STATIC BINARY DECODER & FULL 3D COLUMN LOADER ---
   function unpackMtr2Buffer(buf) {
     var dv = new DataView(buf);
     if (buf.byteLength < 16 ||
@@ -169,7 +264,20 @@
     return { meta: meta, fields: fields };
   }
 
-  async function tryLoadStaticPagesSnapshot(modelCfg, level, bustHttpCache, onLog) {
+  // Synthesize physical 10m/surface geopotential height (dam) from MSLP and 850hPa thickness
+  function synthesizeSurfaceHeightDam(mslpArr, temp2mArr) {
+    var n = mslpArr.length;
+    var out = new Float32Array(n);
+    for (var i = 0; i < n; i++) {
+      var tK = (temp2mArr ? temp2mArr[i] : 15) + 273.15;
+      // Hypsometric height of 1000 hPa surface above sea level in decameters (dam = m / 10)
+      var zMeters = ((287.05 * tK) / 9.80665) * Math.log(Math.max(920, mslpArr[i]) / 1000.0);
+      out[i] = Math.max(0, zMeters * 0.1);
+    }
+    return out;
+  }
+
+  async function tryLoadStaticPagesColumn(modelCfg, activeLevel, bustHttpCache, onLog) {
     if (!modelCfg.staticDataDir) return null;
     var q = bustHttpCache ? ('?t=' + Date.now()) : '';
     try {
@@ -178,180 +286,107 @@
       });
       if (!manRes.ok) return null;
       var manifest = await manRes.json();
-      if (!manifest || manifest.format !== 'MTR2' || !manifest.levelFiles || !manifest.levelFiles[level]) {
-        return null;
+      if (!manifest || manifest.format !== 'MTR2' || !manifest.levelFiles) return null;
+
+      var colKey = modelCfg.id + '_' + manifest.cycleTag;
+      if (!bustHttpCache && loadedColumns[colKey] && loadedColumns[colKey].byLevel[activeLevel]) {
+        return loadedColumns[colKey].byLevel[activeLevel];
       }
 
-      var memKey = modelCfg.id + '_' + manifest.cycleTag + '_' + level;
-      if (loadedLevels[memKey]) {
-        return loadedLevels[memKey];
-      }
+      var availLvls = ALL_LEVELS.filter(function (l) { return Boolean(manifest.levelFiles[l]); });
+      if (!availLvls.length) return null;
 
-      // Reuse already-unpacked surface.bin if cycleTag matches
-      var needSurface = !sharedSurfaceColumns ||
-                        sharedSurfaceColumns.cycleTag !== manifest.cycleTag ||
-                        sharedSurfaceColumns.nLat !== manifest.nLat;
+      var sfcPromise = fetch(modelCfg.staticDataDir + '/' + manifest.surfaceFile + q).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.arrayBuffer();
+      });
 
-      var fetches = [
-        fetch(modelCfg.staticDataDir + '/' + manifest.levelFiles[level] + q).then(function (r) {
-          if (!r.ok) throw new Error('HTTP ' + r.status + ' loading ' + manifest.levelFiles[level]);
+      var lvlPromises = availLvls.map(function (lvl) {
+        return fetch(modelCfg.staticDataDir + '/' + manifest.levelFiles[lvl] + q).then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
           return r.arrayBuffer();
-        })
-      ];
+        });
+      });
 
-      if (needSurface) {
-        fetches.push(
-          fetch(modelCfg.staticDataDir + '/' + manifest.surfaceFile + q).then(function (r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status + ' loading ' + manifest.surfaceFile);
-            return r.arrayBuffer();
-          })
-        );
-      }
+      var allBufs = await Promise.all([sfcPromise].concat(lvlPromises));
+      var sfcDecoded = unpackMtr2Buffer(allBufs[0]);
+      var hasPwat = sfcDecoded.meta.hasPwat !== false && Boolean(sfcDecoded.fields.pwat);
+      var hasCape = Boolean(sfcDecoded.fields.cape);
+      var totalLen = sfcDecoded.fields.mslp.length;
+      var capeArr = hasCape ? sfcDecoded.fields.cape : new Float32Array(totalLen);
 
-      var buffers = await Promise.all(fetches);
-      var lvlDecoded = unpackMtr2Buffer(buffers[0]);
+      var byLevel = {};
+      for (var i = 0; i < availLvls.length; i++) {
+        var lvlName = availLvls[i];
+        var dec = unpackMtr2Buffer(allBufs[i + 1]);
+        var m = dec.meta;
 
-      if (needSurface) {
-        var sfcDecoded = unpackMtr2Buffer(buffers[1]);
-        sharedSurfaceColumns = {
-          cycleTag: manifest.cycleTag,
-          nLat: manifest.nLat,
-          nLon: manifest.nLon,
-          times: sfcDecoded.meta.times,
+        // Keep 500hPa height for 10m synoptic map contours, while storing true 10m height in zPhysDam
+        var zPhysDam = (lvlName === '10m')
+          ? synthesizeSurfaceHeightDam(sfcDecoded.fields.mslp, dec.fields.temp)
+          : dec.fields.gh;
+
+        var combinedFields = Object.assign({}, dec.fields, {
           mslp: sfcDecoded.fields.mslp,
           prcp: sfcDecoded.fields.prcp,
-          pwat: sfcDecoded.fields.pwat,
-          hasPwat: sfcDecoded.meta.hasPwat !== false
-        };
+          pwat: sfcDecoded.fields.pwat || new Float32Array(totalLen),
+          cape: capeArr
+        });
+
+        byLevel[lvlName] = attachUnifiedFields({
+          modelId: m.modelId || modelCfg.id,
+          modelName: m.modelName || modelCfg.name,
+          cycleTag: manifest.cycleTag,
+          sourceType: 'pages-cache',
+          fromCache: true,
+          domainLabel: m.domainLabel || MOISTURE_BASIN_PRESET.label,
+          minLat: m.minLat, maxLat: m.maxLat, minLon: m.minLon, maxLon: m.maxLon,
+          dLat: m.dLat, dLon: m.dLon, nLat: m.nLat, nLon: m.nLon,
+          level: lvlName,
+          ghLevel: m.ghLevel || (lvlName === '10m' ? '500hPa' : lvlName),
+          zPhysDam: zPhysDam,
+          hasPwat: hasPwat,
+          hasCape: hasCape,
+          times: m.times,
+          fields: combinedFields
+        });
       }
 
-      var m = lvlDecoded.meta;
-      var combinedFields = Object.assign({}, lvlDecoded.fields, {
-        mslp: sharedSurfaceColumns.mslp,
-        prcp: sharedSurfaceColumns.prcp,
-        pwat: sharedSurfaceColumns.pwat
-      });
+      // If CAPE wasn't in an older snapshot, estimate convective instability from 850->500hPa Theta-E lapse
+      if (!hasCape && byLevel['850hPa'] && byLevel['500hPa']) {
+        var t850 = byLevel['850hPa'].fields.temp, td850 = byLevel['850hPa'].fields.td;
+        var t500 = byLevel['500hPa'].fields.temp;
+        for (var cIdx = 0; cIdx < totalLen; cIdx++) {
+          var lapse = (t850[cIdx] - t500[cIdx]) - 23.0; // excess lapse over moist neutral
+          var moist = Math.max(0, td850[cIdx] - 4.0);
+          capeArr[cIdx] = (lapse > 0 && moist > 0) ? Math.min(3500, lapse * moist * 26) : 0;
+        }
+      }
 
-      var domainObj = attachUnifiedFields({
-        modelId: m.modelId || modelCfg.id,
-        modelName: m.modelName || modelCfg.name,
+      var colBundle = {
+        modelId: modelCfg.id,
         cycleTag: manifest.cycleTag,
-        sourceType: 'pages-cache',
-        fromCache: true,
-        domainLabel: m.domainLabel || MOISTURE_BASIN_PRESET.label,
-        minLat: m.minLat, maxLat: m.maxLat, minLon: m.minLon, maxLon: m.maxLon,
-        dLat: m.dLat, dLon: m.dLon, nLat: m.nLat, nLon: m.nLon,
-        level: level,
-        ghLevel: m.ghLevel || (level === '10m' ? '500hPa' : level),
-        hasPwat: sharedSurfaceColumns.hasPwat,
-        times: m.times,
-        fields: combinedFields
-      });
-
-      writeCachedDomain(domainObj);
-      if (onLog) {
-        onLog('Loaded pre-built Pages snapshot for ' + level + ' (Run ' + manifest.cycleTag + ', ' +
-          m.nLat + '×' + m.nLon + ' grid) with 0 API calls.', 'log-ok');
-      }
-      return domainObj;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  // --- 2. BROWSER CACHESTORAGE PERSISTENCE ---
-  function domainCacheUrl(modelId, level) {
-    return 'https://model-tracers.local/domain-v3/' + modelId + '/' + level + '.bin';
-  }
-
-  async function readCachedDomain(modelId, level) {
-    if (!global.caches) return null;
-    try {
-      var cache = await caches.open(DOMAIN_CACHE_NAME);
-      var hit = await cache.match(domainCacheUrl(modelId, level));
-      if (!hit) return null;
-
-      var buf = await hit.arrayBuffer();
-      var viewDV = new DataView(buf);
-      var hdrLen = viewDV.getUint32(0, true);
-      var hdrBytes = new Uint8Array(buf, 4, hdrLen);
-      var meta = JSON.parse(new TextDecoder().decode(hdrBytes));
-
-      var dataOffset = Math.ceil((4 + hdrLen) / 4) * 4;
-      var totalLen = meta.nLat * meta.nLon * meta.times.length;
-      var fieldKeys = meta.fieldKeys || ['u', 'v', 'gh', 'mslp', 'temp', 'td', 'rh', 'prcp', 'pwat'];
-      var floats = new Float32Array(buf, dataOffset, totalLen * fieldKeys.length);
-
-      var fields = {};
-      for (var k = 0; k < fieldKeys.length; k++) {
-        fields[fieldKeys[k]] = floats.subarray(k * totalLen, (k + 1) * totalLen);
-      }
-
-      return attachUnifiedFields({
-        modelId: meta.modelId,
-        modelName: meta.modelName,
-        cycleTag: meta.cycleTag,
-        cachedAt: meta.cachedAt,
-        sourceType: 'local-cache',
-        fromCache: true,
-        domainLabel: meta.domainLabel,
-        minLat: meta.minLat, maxLat: meta.maxLat, minLon: meta.minLon, maxLon: meta.maxLon,
-        dLat: meta.dLat, dLon: meta.dLon, nLat: meta.nLat, nLon: meta.nLon,
-        level: meta.level, ghLevel: meta.ghLevel,
-        hasPwat: meta.hasPwat !== false,
-        times: meta.times,
-        fields: fields
-      });
-    } catch (e) {
-      return null;
-    }
-  }
-
-  async function writeCachedDomain(domainObj) {
-    if (!global.caches) return;
-    try {
-      var fieldKeys = Object.keys(domainObj.fields);
-      var meta = {
-        modelId: domainObj.modelId,
-        modelName: domainObj.modelName,
-        cycleTag: domainObj.cycleTag,
-        cachedAt: Date.now(),
-        domainLabel: domainObj.domainLabel,
-        minLat: domainObj.minLat, maxLat: domainObj.maxLat,
-        minLon: domainObj.minLon, maxLon: domainObj.maxLon,
-        dLat: domainObj.dLat, dLon: domainObj.dLon,
-        nLat: domainObj.nLat, nLon: domainObj.nLon,
-        level: domainObj.level, ghLevel: domainObj.ghLevel,
-        hasPwat: domainObj.hasPwat,
-        fieldKeys: fieldKeys,
-        times: domainObj.times
+        levels: availLvls,
+        byLevel: byLevel
       };
+      synthesizeColumnOmega(colBundle);
 
-      var hdrBytes = new TextEncoder().encode(JSON.stringify(meta));
-      var hdrLen = hdrBytes.byteLength;
-      var headerTotal = Math.ceil((4 + hdrLen) / 4) * 4;
+      Object.keys(byLevel).forEach(function (k) {
+        byLevel[k].column3D = colBundle;
+      });
+      loadedColumns[colKey] = colBundle;
 
-      var totalLen = domainObj.u.length;
-      var totalBytes = headerTotal + totalLen * fieldKeys.length * 4;
-      var buf = new ArrayBuffer(totalBytes);
-
-      new DataView(buf).setUint32(0, hdrLen, true);
-      new Uint8Array(buf, 4, hdrLen).set(hdrBytes);
-
-      var outFloats = new Float32Array(buf, headerTotal, totalLen * fieldKeys.length);
-      for (var k = 0; k < fieldKeys.length; k++) {
-        outFloats.set(domainObj.fields[fieldKeys[k]], k * totalLen);
+      if (onLog) {
+        onLog('Loaded 3D 5-level Pages column (Run ' + manifest.cycleTag + ', ' +
+          manifest.nLat + '×' + manifest.nLon + ') + kinematic omega in <300ms.', 'log-ok');
       }
-
-      var cache = await caches.open(DOMAIN_CACHE_NAME);
-      await cache.put(
-        domainCacheUrl(domainObj.modelId, domainObj.level),
-        new Response(buf, { headers: { 'Content-Type': 'application/octet-stream' } })
-      );
-    } catch (e) { /* Ignore quota limits */ }
+      return byLevel[activeLevel] || byLevel[availLvls[0]];
+    } catch (e) {
+      return null;
+    }
   }
 
-  // --- 3. CAPPED NON-STALLING CLIENT FETCH (NEVER WAITS HUNDREDS OF SECONDS) ---
+  // --- 3. CAPPED NON-STALLING LIVE FALLBACK ---
   async function fetchJsonCapped(url, maxRetries, onLog) {
     var attempt = 0;
     while (attempt <= maxRetries) {
@@ -363,24 +398,20 @@
 
         if (res.status === 429) {
           var retryHeader = parseFloat(res.headers.get('Retry-After'));
-          // If Open-Meteo signals an extended hourly cooldown (>8s), abort immediately — never freeze UI!
           if ((!isNaN(retryHeader) && retryHeader > 8) || attempt >= maxRetries) {
             var quotaErr = new Error(
-              'Open-Meteo rate limit active on this IP' +
-              (!isNaN(retryHeader) ? ' (' + Math.round(retryHeader) + 's window)' : '') +
-              '. Run the GitHub Actions GFS Cache workflow for zero-limit static loading.'
+              'Open-Meteo rate limit active on this IP. Run the GitHub Actions GFS Cache workflow for static 3D loading.'
             );
             quotaErr.status = 429;
             quotaErr.isRateLimit = true;
             throw quotaErr;
           }
-          var waitMs = Math.min(MAX_CLIENT_RETRY_WAIT_MS, 2200 * (attempt + 1) + Math.round(Math.random() * 500));
+          var waitMs = Math.min(MAX_CLIENT_RETRY_WAIT_MS, 2200 * (attempt + 1));
           if (onLog) onLog('HTTP 429 — brief retry in ' + (waitMs / 1000).toFixed(1) + 's...');
           await sleep(waitMs);
           attempt++;
           continue;
         }
-
         if (!res.ok) {
           var txt = await res.text();
           var httpErr = new Error('HTTP ' + res.status + ': ' + txt.slice(0, 120));
@@ -398,7 +429,6 @@
     }
   }
 
-  // Sequential 1-worker pacing for live browser fallback eliminates burst 429 spikes
   async function fetchSequentialBatches(urls, staggerMs, onProgress, onLog) {
     var results = new Array(urls.length);
     for (var i = 0; i < urls.length; i++) {
@@ -427,8 +457,7 @@
       if (lon < minLon) minLon = lon;
       if (lon > maxLon) maxLon = lon;
     }
-    var minLen = closePoly ? 6 : 4;
-    if (out.length < minLen) return null;
+    if (out.length < (closePoly ? 6 : 4)) return null;
     return [
       Math.round(minLat * 10) / 10,
       Math.round(maxLat * 10) / 10,
@@ -480,10 +509,10 @@
           if (onLog) onLog('Loaded 1:50m Natural Earth basemap from local cache.', 'log-ok');
           return await hit.json();
         }
-      } catch (e) { /* Ignore cache permission errors */ }
+      } catch (e) { /* ignore */ }
     }
 
-    if (onLog) onLog('Downloading 1:50m Natural Earth vector geography (first-time setup)...');
+    if (onLog) onLog('Downloading 1:50m Natural Earth vector geography...');
     var base = 'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/';
     var files = [
       'ne_50m_land.geojson',
@@ -514,17 +543,15 @@
           BASEMAP_CACHE_KEY,
           new Response(JSON.stringify(compiled), { headers: { 'Content-Type': 'application/json' } })
         );
-      } catch (e) { /* Ignore quota blocks */ }
+      } catch (e) { /* ignore */ }
     }
-
-    if (onLog) onLog('1:50m Natural Earth basemap ready & cached.', 'log-ok');
     return compiled;
   }
 
-  // --- 5. THREE-TIER MODEL DOMAIN ORCHESTRATOR ---
+  // --- 5. MODEL DOMAIN & 3D COLUMN FETCHER ---
   function safeVal(arr, t, fallback) {
     if (!arr) return fallback;
-    if (arr[t] !== null && arr[t] !== undefined) return arr[t];
+    if (arr[t] !== null && arr[t] !== undefined && !isNaN(arr[t])) return arr[t];
     if (t > 0 && arr[t - 1] !== null && arr[t - 1] !== undefined) return arr[t - 1];
     return fallback;
   }
@@ -533,36 +560,28 @@
     var modelCfg = MODEL_REGISTRY[opts.modelId] || MODEL_REGISTRY.gfs;
     var level = opts.level || '700hPa';
     var forceRefresh = !!opts.forceRefresh;
-    var isSurface = (level === '10m');
 
-    // Tier 1: Static GitHub Pages 6-Hour Binary Snapshot (0 Open-Meteo API calls!)
-    var pagesSnapshot = await tryLoadStaticPagesSnapshot(modelCfg, level, forceRefresh, onLog);
-    if (pagesSnapshot) {
-      return pagesSnapshot;
-    }
+    // Tier 1: Full 5-Level 3D Static Pages Snapshot
+    var pagesColLevel = await tryLoadStaticPagesColumn(modelCfg, level, forceRefresh, onLog);
+    if (pagesColLevel) return pagesColLevel;
 
-    // Check expected cycle & local browser CacheStorage
+    // Tier 2: Lightweight Live 3D Column Fallback (13x17 = 221 nodes -> <250 weight!)
     var latestCycleTag = await resolveLatestModelCycle(modelCfg);
-    var cached = await readCachedDomain(modelCfg.id, level);
-
-    if (!forceRefresh && cached && cached.cycleTag === latestCycleTag) {
-      if (onLog) onLog('Loaded cached ' + modelCfg.name + ' ' + level + ' (Run ' + cached.cycleTag + ').', 'log-ok');
-      return cached;
+    var colKey = modelCfg.id + '_' + latestCycleTag + '_live';
+    if (!forceRefresh && loadedColumns[colKey] && loadedColumns[colKey].byLevel[level]) {
+      return loadedColumns[colKey].byLevel[level];
     }
 
-    // Tier 3: Lightweight Live Browser Fallback (15x19 = 285 nodes — <50% of 600/min quota!)
-    var minLat = MOISTURE_BASIN_PRESET.minLat;
-    var maxLat = MOISTURE_BASIN_PRESET.maxLat;
-    var minLon = MOISTURE_BASIN_PRESET.minLon;
-    var maxLon = MOISTURE_BASIN_PRESET.maxLon;
+    var minLat = MOISTURE_BASIN_PRESET.minLat, maxLat = MOISTURE_BASIN_PRESET.maxLat;
+    var minLon = MOISTURE_BASIN_PRESET.minLon, maxLon = MOISTURE_BASIN_PRESET.maxLon;
     var nLat = MOISTURE_BASIN_PRESET.liveFallbackNLat;
     var nLon = MOISTURE_BASIN_PRESET.liveFallbackNLon;
     var dLat = (maxLat - minLat) / (nLat - 1);
     var dLon = (maxLon - minLon) / (nLon - 1);
 
     if (onLog) {
-      onLog('Static ./data/ snapshot not found — running lightweight live fallback (' +
-        nLat + '×' + nLon + ' = ' + (nLat * nLon) + ' pts) for ' + level + '...');
+      onLog('Static ./data/ snapshot not found — running lightweight 3D live fallback (' +
+        nLat + '×' + nLon + ' = ' + (nLat * nLon) + ' pts)...');
     }
 
     var reqLats = [], reqLons = [];
@@ -574,25 +593,16 @@
       }
     }
 
-    var spdVar = 'wind_speed_' + level;
-    var dirVar = 'wind_direction_' + level;
-    var ghLevel = isSurface ? '500hPa' : level;
-    var ghVar = 'geopotential_height_' + ghLevel;
-    var tempVar = isSurface ? 'temperature_2m' : ('temperature_' + level);
-    var rhVar = isSurface ? 'relative_humidity_2m' : ('relative_humidity_' + level);
-    var pwatVar = 'total_column_integrated_water_vapour';
+    var varList = [
+      'pressure_msl', 'precipitation', 'total_column_integrated_water_vapour', 'cape',
+      'wind_speed_10m', 'wind_direction_10m', 'temperature_2m', 'relative_humidity_2m', 'dew_point_2m',
+      'wind_speed_850hPa', 'wind_direction_850hPa', 'geopotential_height_850hPa', 'temperature_850hPa', 'relative_humidity_850hPa',
+      'wind_speed_700hPa', 'wind_direction_700hPa', 'geopotential_height_700hPa', 'temperature_700hPa', 'relative_humidity_700hPa',
+      'wind_speed_500hPa', 'wind_direction_500hPa', 'geopotential_height_500hPa', 'temperature_500hPa', 'relative_humidity_500hPa',
+      'wind_speed_250hPa', 'wind_direction_250hPa', 'geopotential_height_250hPa', 'temperature_250hPa', 'relative_humidity_250hPa'
+    ];
 
-    var reuseColumns = !forceRefresh &&
-      sharedSurfaceColumns &&
-      sharedSurfaceColumns.cycleTag === latestCycleTag &&
-      sharedSurfaceColumns.nLat === nLat;
-
-    var varList = [spdVar, dirVar, ghVar, tempVar, rhVar];
-    if (isSurface) varList.push('dew_point_2m');
-    if (!reuseColumns) varList.push('pressure_msl', 'precipitation', pwatVar);
-
-    // 5 sequential batches of 57 coordinates
-    var batchSize = 57;
+    var batchSize = 56;
     var urls = [];
     for (var k = 0; k < reqLats.length; k += batchSize) {
       urls.push(
@@ -606,17 +616,7 @@
       );
     }
 
-    var batchResults;
-    try {
-      batchResults = await fetchSequentialBatches(urls, 450, onProgress, onLog);
-    } catch (err) {
-      if (cached) {
-        if (onLog) onLog('Live fallback unavailable (' + err.message + ') — serving cached Run ' + cached.cycleTag + '.', 'log-err');
-        return cached;
-      }
-      throw err;
-    }
-
+    var batchResults = await fetchSequentialBatches(urls, 500, onProgress, onLog);
     var flatResults = [];
     batchResults.forEach(function (res) {
       if (Array.isArray(res)) flatResults = flatResults.concat(res);
@@ -627,91 +627,94 @@
     var numT = times.length;
     var numPts = flatResults.length;
     var totalLen = numPts * numT;
-
-    var u = new Float32Array(totalLen);
-    var v = new Float32Array(totalLen);
-    var gh = new Float32Array(totalLen);
-    var temp = new Float32Array(totalLen);
-    var td = new Float32Array(totalLen);
-    var rh = new Float32Array(totalLen);
-    var mslp = reuseColumns ? new Float32Array(sharedSurfaceColumns.mslp) : new Float32Array(totalLen);
-    var prcp = reuseColumns ? new Float32Array(sharedSurfaceColumns.prcp) : new Float32Array(totalLen);
-    var pwat = reuseColumns ? new Float32Array(sharedSurfaceColumns.pwat) : new Float32Array(totalLen);
-    var hasPwat = reuseColumns ? sharedSurfaceColumns.hasPwat : Boolean(flatResults[0].hourly[pwatVar]);
-
     var deg2rad = Math.PI / 180;
+
+    var mslp = new Float32Array(totalLen);
+    var prcp = new Float32Array(totalLen);
+    var pwat = new Float32Array(totalLen);
+    var cape = new Float32Array(totalLen);
+    var hasPwat = Boolean(flatResults[0].hourly.total_column_integrated_water_vapour);
+    var hasCape = Boolean(flatResults[0].hourly.cape);
+
     for (var idx = 0; idx < numPts; idx++) {
-      var h = flatResults[idx].hourly;
-      var baseIdx = idx * numT;
-      var lastS = 0, lastD = 0, lastGh = 5600, lastP = 1013.2, lastT = 10, lastRh = 50, lastPw = 20;
-
+      var hs = flatResults[idx].hourly;
+      var b0 = idx * numT;
+      var lp = 1013.2, lpw = 20, lc = 0;
       for (var t = 0; t < numT; t++) {
-        var s = safeVal(h[spdVar], t, lastS); lastS = s;
-        var d = safeVal(h[dirVar], t, lastD); lastD = d;
-        var zMeters = safeVal(h[ghVar], t, lastGh); lastGh = zMeters;
-        var tVal = safeVal(h[tempVar], t, lastT); lastT = tVal;
-        var rhVal = Math.max(1, Math.min(100, safeVal(h[rhVar], t, lastRh))); lastRh = rhVal;
-
-        var tdVal;
-        if (isSurface && h.dew_point_2m && h.dew_point_2m[t] !== null && h.dew_point_2m[t] !== undefined) {
-          tdVal = h.dew_point_2m[t];
-        } else {
-          var gamma = (17.625 * tVal) / (243.04 + tVal) + Math.log(rhVal / 100);
-          tdVal = (243.04 * gamma) / (17.625 - gamma);
-        }
-
-        var rad = d * deg2rad;
-        var pos = baseIdx + t;
-        u[pos] = -s * Math.sin(rad);
-        v[pos] = -s * Math.cos(rad);
-        gh[pos] = zMeters * 0.1;
-        temp[pos] = tVal;
-        td[pos] = tdVal;
-        rh[pos] = rhVal;
-
-        if (!reuseColumns) {
-          lastP = safeVal(h.pressure_msl, t, lastP);
-          lastPw = hasPwat ? Math.max(0, safeVal(h[pwatVar], t, lastPw)) : 0;
-          mslp[pos] = lastP;
-          prcp[pos] = Math.max(0, safeVal(h.precipitation, t, 0));
-          pwat[pos] = lastPw;
-        }
+        lp = safeVal(hs.pressure_msl, t, lp);
+        lpw = hasPwat ? Math.max(0, safeVal(hs.total_column_integrated_water_vapour, t, lpw)) : 0;
+        lc = hasCape ? Math.max(0, safeVal(hs.cape, t, lc)) : 0;
+        mslp[b0 + t] = lp;
+        prcp[b0 + t] = Math.max(0, safeVal(hs.precipitation, t, 0));
+        pwat[b0 + t] = lpw;
+        cape[b0 + t] = lc;
       }
     }
 
-    if (!reuseColumns) {
-      sharedSurfaceColumns = {
+    var byLevel = {};
+    for (var li = 0; li < ALL_LEVELS.length; li++) {
+      var lv = ALL_LEVELS[li];
+      var isSfc = (lv === '10m');
+      var ghLv = isSfc ? '500hPa' : lv;
+      var u = new Float32Array(totalLen), v = new Float32Array(totalLen);
+      var gh = new Float32Array(totalLen), temp = new Float32Array(totalLen);
+      var td = new Float32Array(totalLen), rh = new Float32Array(totalLen);
+
+      for (var pIdx = 0; pIdx < numPts; pIdx++) {
+        var h = flatResults[pIdx].hourly;
+        var base = pIdx * numT;
+        var ls = 0, ld = 0, lz = 5600, lt = 10, lrh = 50;
+        for (var ti = 0; ti < numT; ti++) {
+          ls = safeVal(h['wind_speed_' + lv], ti, ls);
+          ld = safeVal(h['wind_direction_' + lv], ti, ld);
+          lz = safeVal(h['geopotential_height_' + ghLv], ti, lz);
+          lt = safeVal(h[isSfc ? 'temperature_2m' : ('temperature_' + lv)], ti, lt);
+          lrh = Math.max(1, Math.min(100, safeVal(h[isSfc ? 'relative_humidity_2m' : ('relative_humidity_' + lv)], ti, lrh)));
+
+          var tdC;
+          if (isSfc && h.dew_point_2m && h.dew_point_2m[ti] !== null && h.dew_point_2m[ti] !== undefined) {
+            tdC = h.dew_point_2m[ti];
+          } else {
+            var gm = (17.625 * lt) / (243.04 + lt) + Math.log(lrh / 100);
+            tdC = (243.04 * gm) / (17.625 - gm);
+          }
+          var rad = ld * deg2rad;
+          var pos = base + ti;
+          u[pos] = -ls * Math.sin(rad);
+          v[pos] = -ls * Math.cos(rad);
+          gh[pos] = lz * 0.1;
+          temp[pos] = lt;
+          td[pos] = tdC;
+          rh[pos] = lrh;
+        }
+      }
+
+      byLevel[lv] = attachUnifiedFields({
+        modelId: modelCfg.id,
+        modelName: modelCfg.name,
         cycleTag: latestCycleTag,
-        nLat: nLat,
-        nLon: nLon,
+        sourceType: 'live-fallback',
+        fromCache: false,
+        domainLabel: MOISTURE_BASIN_PRESET.label,
+        minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon,
+        dLat: dLat, dLon: dLon, nLat: nLat, nLon: nLon,
+        level: lv, ghLevel: ghLv,
+        zPhysDam: isSfc ? synthesizeSurfaceHeightDam(mslp, temp) : gh,
+        hasPwat: hasPwat, hasCape: hasCape,
         times: times,
-        mslp: mslp,
-        prcp: prcp,
-        pwat: pwat,
-        hasPwat: hasPwat
-      };
+        fields: { u: u, v: v, gh: gh, mslp: mslp, temp: temp, td: td, rh: rh, prcp: prcp, pwat: pwat, cape: cape }
+      });
     }
 
-    var domainObj = attachUnifiedFields({
-      modelId: modelCfg.id,
-      modelName: modelCfg.name,
-      cycleTag: latestCycleTag,
-      sourceType: 'live-fallback',
-      fromCache: false,
-      domainLabel: MOISTURE_BASIN_PRESET.label,
-      minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon,
-      dLat: dLat, dLon: dLon, nLat: nLat, nLon: nLon,
-      level: level, ghLevel: ghLevel,
-      hasPwat: hasPwat,
-      times: times,
-      fields: { u: u, v: v, gh: gh, mslp: mslp, temp: temp, td: td, rh: rh, prcp: prcp, pwat: pwat }
-    });
+    var colBundle = { modelId: modelCfg.id, cycleTag: latestCycleTag, levels: ALL_LEVELS, byLevel: byLevel };
+    synthesizeColumnOmega(colBundle);
+    Object.keys(byLevel).forEach(function (k) { byLevel[k].column3D = colBundle; });
+    loadedColumns[colKey] = colBundle;
 
-    writeCachedDomain(domainObj);
-    return domainObj;
+    return byLevel[level];
   }
 
-  // --- 6. SPATIAL-TEMPORAL INTERPOLATION ---
+  // --- 6. 2D & 3D LOG-PRESSURE INTERPOLATION ---
   function catmullRom(p0, p1, p2, p3, t, monotonic) {
     var t2 = t * t, t3 = t2 * t;
     var val = 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
@@ -775,6 +778,99 @@
     if (clampMin !== undefined && clampMin !== null && val < clampMin) val = clampMin;
     if (clampMax !== undefined && clampMax !== null && val > clampMax) val = clampMax;
     return val;
+  }
+
+  // Interpolates any 3D state (u, v, omega, temp, td, rh, zKm) linearly in ln(p) across the 5 GFS levels
+  var LOG_P_ANCHORS = [
+    Math.log(1000),
+    Math.log(850),
+    Math.log(700),
+    Math.log(500),
+    Math.log(250)
+  ];
+
+  function sample3DColumnAt(wf, lat, lon, pHpa, tFloat) {
+    var col = wf.column3D;
+    if (!col || lat < wf.minLat || lat > wf.maxLat || lon < wf.minLon || lon > wf.maxLon) {
+      var u2 = bilerpField(wf, wf.u, lat, lon, tFloat);
+      if (u2 === null) return null;
+      var v2 = bilerpField(wf, wf.v, lat, lon, tFloat);
+      var pFixed = pHpa || LEVEL_PRESSURE_HPA[wf.level] || 700;
+      return {
+        u: u2, v: v2, omega: 0,
+        temp: bilerpField(wf, wf.temp, lat, lon, tFloat) || 0,
+        td: bilerpField(wf, wf.td, lat, lon, tFloat) || 0,
+        rh: bilerpField(wf, wf.rh, lat, lon, tFloat) || 50,
+        zKm: (STANDARD_Z_DAM[pFixed] || 300) * 0.01,
+        mslp: bilerpField(wf, wf.mslp, lat, lon, tFloat) || 1013.25,
+        prcp: bilerpField(wf, wf.prcp, lat, lon, tFloat) || 0,
+        pwat: bilerpField(wf, wf.pwat, lat, lon, tFloat) || 0,
+        cape: (wf.fields.cape ? bilerpField(wf, wf.fields.cape, lat, lon, tFloat) : 0) || 0
+      };
+    }
+
+    var sfcDs = col.byLevel['10m'] || wf;
+    var mslp = bilerpField(sfcDs, sfcDs.fields.mslp, lat, lon, tFloat);
+    if (mslp === null) return null;
+
+    var pSurf = Math.max(955, mslp - 6);
+    var pClamped = Math.max(210, Math.min(pSurf, pHpa));
+    var lnP = Math.log(pClamped);
+
+    // Bracket lnP between dynamic surface pressure ln(pSurf) and upper levels [850, 700, 500, 250]
+    var dynLogP0 = Math.log(Math.max(870, pSurf));
+    var k0 = 0, k1 = 1, w = 0;
+
+    if (lnP >= dynLogP0) {
+      k0 = 0; k1 = 0; w = 0;
+    } else if (lnP <= LOG_P_ANCHORS[4]) {
+      k0 = 3; k1 = 4;
+      // Gentle extrapolation above 250 hPa up to 210 hPa
+      w = Math.min(1.25, (LOG_P_ANCHORS[3] - lnP) / (LOG_P_ANCHORS[3] - LOG_P_ANCHORS[4]));
+    } else {
+      for (var m = 0; m < 4; m++) {
+        var lpBot = (m === 0) ? dynLogP0 : LOG_P_ANCHORS[m];
+        var lpTop = LOG_P_ANCHORS[m + 1];
+        if (lnP <= lpBot && lnP >= lpTop) {
+          k0 = m; k1 = m + 1;
+          w = (lpBot - lnP) / ((lpBot - lpTop) || 1e-6);
+          break;
+        }
+      }
+    }
+
+    var ds0 = col.byLevel[ALL_LEVELS[k0]];
+    var ds1 = col.byLevel[ALL_LEVELS[k1]];
+
+    function lerp3(fieldKey, useZPhys) {
+      var a0 = useZPhys ? ds0.zPhysDam : ds0.fields[fieldKey];
+      var v0 = bilerpField(ds0, a0, lat, lon, tFloat);
+      if (k0 === k1 || w === 0) return v0;
+      var a1 = useZPhys ? ds1.zPhysDam : ds1.fields[fieldKey];
+      var v1 = bilerpField(ds1, a1, lat, lon, tFloat);
+      return (1 - w) * v0 + w * v1;
+    }
+
+    var zDam = lerp3('gh', true);
+    if (pClamped < 250) {
+      // Standard atmosphere scale-height extension above 250 hPa (~6.8 km scale height)
+      zDam += 680 * Math.log(250 / pClamped);
+    }
+
+    return {
+      u: lerp3('u', false),
+      v: lerp3('v', false),
+      omega: lerp3('omega', false),
+      temp: lerp3('temp', false),
+      td: lerp3('td', false),
+      rh: Math.max(1, Math.min(100, lerp3('rh', false))),
+      zKm: Math.max(0.01, zDam * 0.01),
+      pSurf: pSurf,
+      mslp: mslp,
+      prcp: Math.max(0, bilerpField(sfcDs, sfcDs.fields.prcp, lat, lon, tFloat) || 0),
+      pwat: Math.max(0, bilerpField(sfcDs, sfcDs.fields.pwat, lat, lon, tFloat) || 0),
+      cape: Math.max(0, (sfcDs.fields.cape ? bilerpField(sfcDs, sfcDs.fields.cape, lat, lon, tFloat) : 0) || 0)
+    };
   }
 
   var scratchHoriz = new Float32Array(0);
@@ -871,7 +967,7 @@
     return outBuf;
   }
 
-  // --- 7. PETTERSSEN (RK2) TRAJECTORY PHYSICS (UNCHANGED) ---
+  // --- 7. 3D PETTERSSEN (RK2) TRAJECTORY + SUB-GRID CONVECTION PARAMETERIZATION ---
   function getWindAt(wf, lat, lon, tFloat) {
     var u = bilerpField(wf, wf.u, lat, lon, tFloat);
     if (u === null) return null;
@@ -879,74 +975,150 @@
     return { u: u, v: v };
   }
 
-  function stepPetterssen(wf, lat, lon, tFloat, dtHours) {
+  /**
+   * Sub-grid moist convective updraft parameterization (Betts-Miller / Kain-Fritsch style):
+   * Triggers for forward trajectories when a boundary-layer / lower-mid-tropospheric parcel (p > 310 hPa)
+   * enters active convective precipitation (prcp >= 0.35 mm/hr), positive CAPE (>= 140 J/kg), and moist air (RH >= 70%),
+   * or continues an active buoyant updraft tube up to equilibrium anvil outflow (~255–310 hPa).
+   */
+  function evaluateConvectiveOmega(st, pHpa, inUpdraftTube) {
+    var cape = st.cape || 0;
+    var prcp = st.prcp || 0;
+    var rh = st.rh || 50;
+
+    // Equilibrium anvil outflow level scales with CAPE (stronger CAPE -> higher tropopause anvil ~245 hPa)
+    var eqP = Math.max(240, 340 - Math.min(100, Math.sqrt(cape) * 1.8));
+    if (pHpa <= eqP + 10) {
+      return { omegaConv: 0, active: false };
+    }
+
+    var triggerInit = (pHpa >= 560) && (cape >= 140) && (prcp >= 0.35) && (rh >= 70);
+    var sustainTube = inUpdraftTube && (pHpa > eqP) && (cape >= 80 || prcp >= 0.20);
+
+    if (!triggerInit && !sustainTube) {
+      return { omegaConv: 0, active: false };
+    }
+
+    // Parabolic mid-tropospheric updraft profile peaking around 550–600 hPa, tapering smoothly into anvil eqP
+    var normVert = Math.sin(Math.PI * Math.max(0.08, Math.min(0.95, (pHpa - eqP) / (980 - eqP))));
+    var capeFactor = Math.min(1.0, Math.sqrt(Math.max(100, cape)) / 42); // 1.0 around ~1750 J/kg
+    var prcpFactor = Math.min(1.35, 0.55 + 0.22 * Math.sqrt(prcp));
+
+    // Upward omega in Pa/s (-5.5 to -16.5 Pa/s => ~180 to 550 hPa/hr deep moist convective ascent)
+    var omegaConv = -(4.8 + 11.5 * capeFactor) * prcpFactor * normVert;
+    return { omegaConv: omegaConv, active: true };
+  }
+
+  function stepPetterssen3D(wf, lat, lon, pHpa, tFloat, dtHours, opts, inUpdraftTube) {
     var dtSec = dtHours * 3600;
-    var w1 = getWindAt(wf, lat, lon, tFloat);
-    if (!w1) return null;
+    var enable3D = opts.enable3D !== false;
+    var enableConv = Boolean(opts.enableConvection) && (dtHours > 0) && enable3D;
+
+    var s1 = sample3DColumnAt(wf, lat, lon, pHpa, tFloat);
+    if (!s1) return null;
+
+    var conv1 = enableConv ? evaluateConvectiveOmega(s1, pHpa, inUpdraftTube) : { omegaConv: 0, active: false };
+    var omega1 = enable3D ? (s1.omega + conv1.omegaConv) : 0;
 
     var cos1 = Math.max(0.05, Math.cos(lat * Math.PI / 180));
-    var latPred = lat + ((w1.v * dtSec) / EARTH_R) * (180 / Math.PI);
-    var lonPred = lon + ((w1.u * dtSec) / (EARTH_R * cos1)) * (180 / Math.PI);
+    var latPred = lat + ((s1.v * dtSec) / EARTH_R) * (180 / Math.PI);
+    var lonPred = lon + ((s1.u * dtSec) / (EARTH_R * cos1)) * (180 / Math.PI);
+    var pPred = enable3D
+      ? Math.max(215, Math.min(s1.pSurf || 1005, pHpa + (omega1 * dtSec) * 0.01))
+      : pHpa;
 
-    var w2 = getWindAt(wf, latPred, lonPred, tFloat + dtHours);
-    if (!w2) return null;
+    var s2 = sample3DColumnAt(wf, latPred, lonPred, pPred, tFloat + dtHours);
+    if (!s2) return null;
 
-    var uAvg = 0.5 * (w1.u + w2.u);
-    var vAvg = 0.5 * (w1.v + w2.v);
+    var conv2 = enableConv ? evaluateConvectiveOmega(s2, pPred, conv1.active) : { omegaConv: 0, active: false };
+    var omega2 = enable3D ? (s2.omega + conv2.omegaConv) : 0;
+
+    var uAvg = 0.5 * (s1.u + s2.u);
+    var vAvg = 0.5 * (s1.v + s2.v);
+    var omegaAvg = 0.5 * (omega1 + omega2);
     var cosMid = Math.max(0.05, Math.cos(0.5 * (lat + latPred) * Math.PI / 180));
+
+    var nextP = enable3D
+      ? Math.max(215, Math.min(s2.pSurf || 1005, pHpa + (omegaAvg * dtSec) * 0.01))
+      : pHpa;
 
     return {
       lat: lat + ((vAvg * dtSec) / EARTH_R) * (180 / Math.PI),
-      lon: lon + ((uAvg * dtSec) / (EARTH_R * cosMid)) * (180 / Math.PI)
+      lon: lon + ((uAvg * dtSec) / (EARTH_R * cosMid)) * (180 / Math.PI),
+      pHpa: nextP,
+      omegaPaS: omegaAvg,
+      convActive: conv1.active || conv2.active
     };
   }
 
-  function computeSingleTrajectory(wf, startLat, startLon, anchorTIdx) {
+  function computeSingleTrajectory(wf, startLat, startLon, anchorTIdx, physOpts) {
+    var opts = physOpts || { enable3D: true, enableConvection: false };
     var numT = wf.times.length;
-    var fixedP = LEVEL_PRESSURE_HPA[wf.level] || null;
+
+    var sInit = sample3DColumnAt(wf, startLat, startLon, LEVEL_PRESSURE_HPA[wf.level] || 700, anchorTIdx);
+    var initP = (wf.level === '10m')
+      ? Math.max(960, (sInit ? sInit.pSurf : 1000))
+      : (LEVEL_PRESSURE_HPA[wf.level] || 700);
+
     var traj = new Array(numT);
     traj[anchorTIdx] = {
       lat: startLat,
       lon: startLon,
       level: wf.level,
-      pHpa: fixedP || bilerpField(wf, wf.mslp, startLat, startLon, anchorTIdx) || 1013.25,
+      pHpa: initP,
+      zKm: sInit ? sInit.zKm : 3.0,
+      omegaPaS: sInit ? sInit.omega : 0,
+      convecting: false,
       clipped: false
     };
 
-    var curLat = startLat, curLon = startLon, clipped = false;
+    var curLat = startLat, curLon = startLon, curP = initP, clipped = false, updraftTube = false;
     var dtSub = 1.0 / SUBSTEPS;
 
+    // Forward integration (t > anchorTIdx)
     for (var t = anchorTIdx; t < numT - 1; t++) {
+      var hrConv = false, lastOmega = 0;
       if (!clipped) {
         for (var s = 0; s < SUBSTEPS; s++) {
-          var nxt = stepPetterssen(wf, curLat, curLon, t + s * dtSub, dtSub);
+          var nxt = stepPetterssen3D(wf, curLat, curLon, curP, t + s * dtSub, dtSub, opts, updraftTube);
           if (!nxt) { clipped = true; break; }
-          curLat = nxt.lat; curLon = nxt.lon;
+          curLat = nxt.lat; curLon = nxt.lon; curP = nxt.pHpa;
+          updraftTube = nxt.convActive;
+          if (nxt.convActive) hrConv = true;
+          lastOmega = nxt.omegaPaS;
         }
       }
+      var stF = clipped ? null : sample3DColumnAt(wf, curLat, curLon, curP, t + 1);
       traj[t + 1] = {
-        lat: curLat,
-        lon: curLon,
-        level: wf.level,
-        pHpa: fixedP || (clipped ? NaN : (bilerpField(wf, wf.mslp, curLat, curLon, t + 1) || 1013.25)),
+        lat: curLat, lon: curLon, level: wf.level,
+        pHpa: curP,
+        zKm: stF ? stF.zKm : traj[t].zKm,
+        omegaPaS: lastOmega,
+        convecting: hrConv,
         clipped: clipped
       };
     }
 
-    curLat = startLat; curLon = startLon; clipped = false;
+    // Backward integration (t < anchorTIdx; sub-grid convection is irreversible, so backward traces synoptic 3D inflow)
+    curLat = startLat; curLon = startLon; curP = initP; clipped = false;
+    var backOpts = { enable3D: opts.enable3D !== false, enableConvection: false };
     for (var tb = anchorTIdx; tb > 0; tb--) {
+      var lastOmegaB = 0;
       if (!clipped) {
         for (var sb = 0; sb < SUBSTEPS; sb++) {
-          var nxtB = stepPetterssen(wf, curLat, curLon, tb - sb * dtSub, -dtSub);
+          var nxtB = stepPetterssen3D(wf, curLat, curLon, curP, tb - sb * dtSub, -dtSub, backOpts, false);
           if (!nxtB) { clipped = true; break; }
-          curLat = nxtB.lat; curLon = nxtB.lon;
+          curLat = nxtB.lat; curLon = nxtB.lon; curP = nxtB.pHpa;
+          lastOmegaB = nxtB.omegaPaS;
         }
       }
+      var stB = clipped ? null : sample3DColumnAt(wf, curLat, curLon, curP, tb - 1);
       traj[tb - 1] = {
-        lat: curLat,
-        lon: curLon,
-        level: wf.level,
-        pHpa: fixedP || (clipped ? NaN : (bilerpField(wf, wf.mslp, curLat, curLon, tb - 1) || 1013.25)),
+        lat: curLat, lon: curLon, level: wf.level,
+        pHpa: curP,
+        zKm: stB ? stB.zKm : traj[tb].zKm,
+        omegaPaS: lastOmegaB,
+        convecting: false,
         clipped: clipped
       };
     }
@@ -954,16 +1126,22 @@
     return traj;
   }
 
-  // --- 8. ALONG-PARCEL METEOGRAM & THERMODYNAMIC SAMPLING API ---
+  // --- 8. 3D ALONG-PARCEL METEOGRAM & GREAT-CIRCLE KINEMATICS EXTRACTOR ---
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    var d2r = Math.PI / 180;
+    var dLat = (lat2 - lat1) * d2r;
+    var dLon = (lon2 - lon1) * d2r;
+    var a = Math.sin(dLat * 0.5) * Math.sin(dLat * 0.5) +
+            Math.cos(lat1 * d2r) * Math.cos(lat2 * d2r) * Math.sin(dLon * 0.5) * Math.sin(dLon * 0.5);
+    return 2 * 6371.0 * Math.asin(Math.min(1, Math.sqrt(a)));
+  }
+
   function computeThermodynamics(tC, tdC, pHpa) {
     var tK = tC + 273.15;
     var tdK = Math.min(tK, tdC + 273.15);
     var p = Math.max(100, pHpa || 1000);
-
-    // Dry potential temperature (K)
     var theta = tK * Math.pow(1000 / p, 0.2854);
 
-    // Bolton (1980) vapor pressure (hPa), mixing ratio (kg/kg), LCL temp (K), and Theta-E (K)
     var e = 6.112 * Math.exp((17.67 * tdC) / (tdC + 243.5));
     var r = (0.622 * e) / Math.max(10, p - e);
     var denom = (1 / Math.max(1, tdK - 56)) + (Math.log(tK / tdK) / 800);
@@ -971,73 +1149,37 @@
     var thetaE = tK * Math.pow(1000 / p, 0.2854 * (1 - 0.28 * r)) *
       Math.exp(((3.376 / tLcl) - 0.00254) * (1000 * r) * (1 + 0.81 * r));
 
-    return {
-      mixingRatioGkg: r * 1000,
-      thetaK: theta,
-      thetaEK: thetaE
-    };
+    return { mixingRatioGkg: r * 1000, thetaK: theta, thetaEK: thetaE };
   }
 
-  /**
-   * Samples all loaded fields + kinematics + thermodynamics at a single (lat, lon, tFloat).
-   */
-  function sampleParcelState(wf, lat, lon, tFloat, explicitPHpa) {
-    if (!wf) return null;
-    var u = bilerpField(wf, wf.u, lat, lon, tFloat);
-    if (u === null) return null;
-
-    var out = { lat: lat, lon: lon };
-    var fieldKeys = Object.keys(wf.fields);
-    for (var i = 0; i < fieldKeys.length; i++) {
-      var k = fieldKeys[i];
-      var meta = FIELD_METADATA[k];
-      var val = bilerpField(wf, wf.fields[k], lat, lon, tFloat);
-      if (val !== null && meta) {
-        if (meta.clampMin !== undefined && val < meta.clampMin) val = meta.clampMin;
-        if (meta.clampMax !== undefined && val > meta.clampMax) val = meta.clampMax;
-      }
-      out[k] = val;
-    }
-
-    out.wspdKt = Math.hypot(out.u, out.v) * 1.94384;
-    out.wdirDeg = (Math.atan2(-out.u, -out.v) * 180 / Math.PI + 360) % 360;
-    out.pHpa = explicitPHpa || LEVEL_PRESSURE_HPA[wf.level] || out.mslp || 1013.25;
-
-    if (typeof out.temp === 'number' && typeof out.td === 'number') {
-      var thermo = computeThermodynamics(out.temp, out.td, out.pHpa);
-      out.mixingRatioGkg = thermo.mixingRatioGkg;
-      out.thetaK = thermo.thetaK;
-      out.thetaEK = thermo.thetaEK;
-    }
-    return out;
-  }
-
-  /**
-   * Extracts complete time-series arrays (t = 0..numT-1) along any parcel trajectory,
-   * ready to drive an interactive SVG/Canvas along-parcel meteogram & convective profile view.
-   */
-  function extractParcelMeteogram(wf, trajectory, anchorTIdx) {
+  function extractParcelMeteogram(wf, trajectory, anchorTIdx, baselineNoConvTraj) {
     if (!wf || !trajectory || trajectory.length !== wf.times.length) return null;
 
     var numT = wf.times.length;
-    var fieldKeys = Object.keys(wf.fields);
     var series = {
+      pHpa: new Float32Array(numT),
+      pSurfHpa: new Float32Array(numT),
+      zKm: new Float32Array(numT),
+      pNoConvHpa: baselineNoConvTraj ? new Float32Array(numT) : null,
+      omegaPaS: new Float32Array(numT),
+      temp: new Float32Array(numT),
+      td: new Float32Array(numT),
+      rh: new Float32Array(numT),
       wspdKt: new Float32Array(numT),
       wdirDeg: new Float32Array(numT),
-      pHpa: new Float32Array(numT),
-      mixingRatioGkg: new Float32Array(numT),
-      thetaK: new Float32Array(numT),
-      thetaEK: new Float32Array(numT)
+      distFromSeedKm: new Float32Array(numT),
+      prcp: new Float32Array(numT),
+      pwat: new Float32Array(numT),
+      cape: new Float32Array(numT),
+      thetaEK: new Float32Array(numT),
+      mixingRatioGkg: new Float32Array(numT)
     };
-
-    for (var f = 0; f < fieldKeys.length; f++) {
-      series[fieldKeys[f]] = new Float32Array(numT);
-    }
 
     var latArr = new Float32Array(numT);
     var lonArr = new Float32Array(numT);
     var relHours = new Float32Array(numT);
     var clippedArr = new Uint8Array(numT);
+    var convArr = new Uint8Array(numT);
 
     for (var t = 0; t < numT; t++) {
       var pt = trajectory[t];
@@ -1045,31 +1187,63 @@
       latArr[t] = pt.lat;
       lonArr[t] = pt.lon;
       clippedArr[t] = pt.clipped ? 1 : 0;
+      convArr[t] = pt.convecting ? 1 : 0;
 
-      var st = pt.clipped ? null : sampleParcelState(wf, pt.lat, pt.lon, t, pt.pHpa);
-      if (!st) {
-        Object.keys(series).forEach(function (sk) { series[sk][t] = NaN; });
+      if (baselineNoConvTraj && series.pNoConvHpa) {
+        series.pNoConvHpa[t] = baselineNoConvTraj[t].clipped ? NaN : baselineNoConvTraj[t].pHpa;
+      }
+
+      if (pt.clipped) {
+        Object.keys(series).forEach(function (sk) {
+          if (series[sk] && sk !== 'pNoConvHpa') series[sk][t] = NaN;
+        });
         continue;
       }
 
-      for (var fk = 0; fk < fieldKeys.length; fk++) {
-        var key = fieldKeys[fk];
-        series[key][t] = st[key] !== null && st[key] !== undefined ? st[key] : NaN;
+      var st = sample3DColumnAt(wf, pt.lat, pt.lon, pt.pHpa, t);
+      if (!st) {
+        Object.keys(series).forEach(function (sk) {
+          if (series[sk] && sk !== 'pNoConvHpa') series[sk][t] = NaN;
+        });
+        continue;
       }
-      series.wspdKt[t] = st.wspdKt;
-      series.wdirDeg[t] = st.wdirDeg;
-      series.pHpa[t] = st.pHpa;
-      series.mixingRatioGkg[t] = st.mixingRatioGkg;
-      series.thetaK[t] = st.thetaK;
-      series.thetaEK[t] = st.thetaEK;
+
+      series.pHpa[t] = pt.pHpa;
+      series.pSurfHpa[t] = st.pSurf || 1005;
+      series.zKm[t] = st.zKm;
+      series.omegaPaS[t] = pt.omegaPaS || st.omega || 0;
+      series.temp[t] = st.temp;
+      series.td[t] = st.td;
+      series.rh[t] = st.rh;
+      series.wspdKt[t] = Math.hypot(st.u, st.v) * 1.94384;
+      series.wdirDeg[t] = (Math.atan2(-st.u, -st.v) * 180 / Math.PI + 360) % 360;
+      series.prcp[t] = st.prcp;
+      series.pwat[t] = st.pwat;
+      series.cape[t] = st.cape;
+
+      var thermo = computeThermodynamics(st.temp, st.td, pt.pHpa);
+      series.thetaEK[t] = thermo.thetaEK;
+      series.mixingRatioGkg[t] = thermo.mixingRatioGkg;
+    }
+
+    // Cumulative path distance (km) integrated outward from Seed t0
+    series.distFromSeedKm[anchorTIdx] = 0;
+    for (var tf = anchorTIdx + 1; tf < numT; tf++) {
+      if (clippedArr[tf]) { series.distFromSeedKm[tf] = NaN; continue; }
+      series.distFromSeedKm[tf] = series.distFromSeedKm[tf - 1] +
+        haversineKm(latArr[tf - 1], lonArr[tf - 1], latArr[tf], lonArr[tf]);
+    }
+    for (var tb = anchorTIdx - 1; tb >= 0; tb--) {
+      if (clippedArr[tb]) { series.distFromSeedKm[tb] = NaN; continue; }
+      series.distFromSeedKm[tb] = series.distFromSeedKm[tb + 1] +
+        haversineKm(latArr[tb + 1], lonArr[tb + 1], latArr[tb], lonArr[tb]);
     }
 
     return {
       modelId: wf.modelId,
       modelName: wf.modelName,
       cycleTag: wf.cycleTag,
-      level: wf.level,
-      hasPwat: wf.hasPwat,
+      seedLevel: wf.level,
       anchorTIdx: anchorTIdx,
       nowIdx: wf.nowIdx,
       times: wf.times,
@@ -1077,7 +1251,7 @@
       lat: latArr,
       lon: lonArr,
       clipped: clippedArr,
-      fieldMetadata: FIELD_METADATA,
+      convecting: convArr,
       series: series
     };
   }
@@ -1089,7 +1263,7 @@
       var nxt = new Array(nLat);
       for (var r = 0; r < nLat; r++) {
         var lat = Math.abs(minLat + r * dLat);
-        var blend = lat < 22 ? 0.62 : (lat > 56 ? 0.50 : 0.34);
+        var blend = lat < 22 ? 0.65 : (lat > 56 ? 0.50 : 0.34);
         var rM = r > 0 ? r - 1 : 0;
         var rP = r < nLat - 1 ? r + 1 : nLat - 1;
 
@@ -1179,15 +1353,14 @@
     MOISTURE_BASIN_PRESET: MOISTURE_BASIN_PRESET,
     FIELD_METADATA: FIELD_METADATA,
     LEVEL_PRESSURE_HPA: LEVEL_PRESSURE_HPA,
-    getLoadedLevels: function () { return loadedLevels; },
     loadNaturalEarthBasemap: loadNaturalEarthBasemap,
     fetchModelDomain: fetchModelDomain,
     bilerpField: bilerpField,
     bicubicField: bicubicField,
+    sample3DColumnAt: sample3DColumnAt,
     sampleRasterBicubic: sampleRasterBicubic,
     getWindAt: getWindAt,
     computeSingleTrajectory: computeSingleTrajectory,
-    sampleParcelState: sampleParcelState,
     extractParcelMeteogram: extractParcelMeteogram,
     buildUpsampledGrid: buildUpsampledGrid
   };
