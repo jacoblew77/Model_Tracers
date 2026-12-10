@@ -1,35 +1,112 @@
 /**
- * Model Tracers — Web Mercator Map Engine, Domain-Clipped Marching Squares,
- * 3D Convective Trajectory Controls & Interactive Two-Track Parcel Meteogram
+ * Model Tracers — Web Mercator Map Engine, Direct Shape-Preserving Parcel Dragging,
+ * Info Popovers, Movable/Resizable Meteogram Window & Experimental 3D Physics Controls
  */
 (function () {
   'use strict';
 
   var Engine = window.TracerEngine;
-  var tBoot = Date.now();
   var statusBox = document.getElementById('statusBox');
-  var logBox = document.getElementById('logBox');
   var timeReadout = document.getElementById('timeReadout');
 
   function log(msg, cls) {
-    var dt = ((Date.now() - tBoot) / 1000).toFixed(2);
-    var div = document.createElement('div');
-    if (cls) div.className = cls;
-    div.textContent = '[+' + dt + 's] ' + msg;
-    logBox.appendChild(div);
-    logBox.scrollTop = logBox.scrollHeight;
+    if (cls === 'log-err') console.warn('[Model Tracers]', msg);
+    else console.info('[Model Tracers]', msg);
   }
 
   window.addEventListener('error', function (e) {
-    log('Error: ' + e.message, 'log-err');
-    logBox.classList.add('open');
+    console.error('[Model Tracers Error]', e.message);
   });
 
-  document.getElementById('toggleLogsBtn').onclick = function () {
-    logBox.classList.toggle('open');
-  };
+  // --- 1. INFORMATIONAL "i" BUBBLE POPOVER SYSTEM ---
+  var infoTooltip = document.getElementById('infoTooltip');
+  var pinnedInfoIcon = null;
 
-  // --- 1. TRUE WEB MERCATOR PROJECTION (EPSG:3857) ---
+  function positionInfoTooltip(anchorEl) {
+    if (!anchorEl) return;
+    var text = anchorEl.getAttribute('data-tip');
+    if (!text) return;
+
+    infoTooltip.textContent = text;
+    infoTooltip.classList.add('visible');
+    infoTooltip.setAttribute('aria-hidden', 'false');
+
+    var r = anchorEl.getBoundingClientRect();
+    var tw = infoTooltip.offsetWidth || 260;
+    var th = infoTooltip.offsetHeight || 70;
+
+    var left = r.right + 10;
+    var top = r.top - 6;
+
+    if (left + tw > window.innerWidth - 12) {
+      left = Math.max(12, r.left - tw - 10);
+    }
+    if (left < 12) left = 12;
+    if (top + th > window.innerHeight - 12) {
+      top = Math.max(12, window.innerHeight - th - 12);
+    }
+    if (top < 12) top = 12;
+
+    infoTooltip.style.left = Math.round(left) + 'px';
+    infoTooltip.style.top = Math.round(top) + 'px';
+  }
+
+  function hideInfoTooltip() {
+    infoTooltip.classList.remove('visible');
+    infoTooltip.setAttribute('aria-hidden', 'true');
+  }
+
+  document.querySelectorAll('.info-icon').forEach(function (icon) {
+    icon.addEventListener('mouseenter', function () {
+      if (!pinnedInfoIcon) positionInfoTooltip(icon);
+    });
+    icon.addEventListener('mouseleave', function () {
+      if (pinnedInfoIcon !== icon) hideInfoTooltip();
+    });
+    icon.addEventListener('focus', function () {
+      positionInfoTooltip(icon);
+    });
+    icon.addEventListener('blur', function () {
+      if (pinnedInfoIcon !== icon) hideInfoTooltip();
+    });
+    icon.addEventListener('mousedown', function (e) {
+      e.stopPropagation();
+    });
+    icon.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (pinnedInfoIcon === icon) {
+        pinnedInfoIcon = null;
+        hideInfoTooltip();
+      } else {
+        pinnedInfoIcon = icon;
+        positionInfoTooltip(icon);
+      }
+    });
+    icon.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        icon.click();
+      }
+    });
+  });
+
+  document.addEventListener('mousedown', function (e) {
+    if (pinnedInfoIcon && !e.target.closest('.info-icon')) {
+      pinnedInfoIcon = null;
+      hideInfoTooltip();
+    }
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && pinnedInfoIcon) {
+      pinnedInfoIcon = null;
+      hideInfoTooltip();
+    }
+  });
+
+  // --- 2. TRUE WEB MERCATOR PROJECTION (EPSG:3857) ---
   var canvas = document.getElementById('mapCanvas');
   var ctx = canvas.getContext('2d');
   var DEG2RAD = Math.PI / 180;
@@ -103,7 +180,7 @@
     { n: 'Bogotá', lat: 4.71, lon: -74.07, minS: 8 }, { n: 'Bermuda', lat: 32.30, lon: -64.78, minS: 9 }
   ];
 
-  // --- 2. METEOROLOGICAL COLOR SCALES ---
+  // --- 3. METEOROLOGICAL COLOR SCALES & STATE DEFAULTS ---
   var useFahrenheit = true;
   var activeShadedField = 'td';
   var showHeightContours = true;
@@ -111,11 +188,12 @@
   var showWindBarbs = true;
   var showPaths = false;
 
-  var enableVertical3D = true;
+  // Experimental features default to OFF for a clean first-time experience
+  var enableVertical3D = false;
   var enableConvection = false;
-  var meteogramOpen = true;
-  var meteoHalfWindowHrs = 36; // default ±72h total span (36h each side) -> synced with active button below
-  var meteoSpanHrs = 72;       // ±72h button = 72h each side (144h window) or ±hrs; here data-hrs="72" = ±72h
+  var meteogramOpen = false;
+
+  var meteoSpanHrs = 72;
   var meteoCenterMode = 'seed';
   var meteoTrack2Mode = 'thermo';
   var meteoHoverTIdx = null;
@@ -271,7 +349,7 @@
 
   function cToDisplay(c) { return useFahrenheit ? (c * 9 / 5 + 32) : c; }
 
-  // --- 3. CIRCULAR PARCEL STATE, 3D TRAJECTORIES & METEOGRAM SERIES ---
+  // --- 4. PARCEL CLUSTER STATE, SHAPE SNAPSHOTS & TRAJECTORY COORDINATION ---
   var RING_COUNT = 12;
   var COMPASS_RING = ['E', 'ENE', 'NNE', 'N', 'NNW', 'WNW', 'W', 'WSW', 'SSW', 'S', 'SSE', 'ESE'];
   var windField = null;
@@ -283,7 +361,7 @@
   var centerSeed = { lat: 36.5, lon: -100.0 };
   var seedOffsets = [];
   var trajectories = [];
-  var baselineNoConvTraj = null; // Comparison reference when convection is ON
+  var baselineNoConvTraj = null;
   var activeMeteogram = null;
 
   var parcelSelectEl = document.getElementById('parcelSelect');
@@ -323,9 +401,30 @@
     };
   }
 
+  /**
+   * Freezes the active green parcel's exact current shape at currentTIdx as the active seed offsets
+   * so dragging or reshaping the green parcel at any timestamp moves 1:1 with the cursor and preserves shape.
+   */
+  function snapshotActiveParcelShapeAtCurrentT() {
+    if (!trajectories.length) return;
+    var cPt = trajectories[0][currentTIdx];
+    centerSeed.lat = cPt.lat;
+    centerSeed.lon = cPt.lon;
+    var cosLat = Math.max(0.2, Math.cos(centerSeed.lat * DEG2RAD));
+    seedOffsets[0] = { dyDeg: 0, dxDeg: 0 };
+    for (var i = 1; i < trajectories.length; i++) {
+      var pt = trajectories[i][currentTIdx];
+      seedOffsets[i] = {
+        dyDeg: pt.lat - centerSeed.lat,
+        dxDeg: (pt.lon - centerSeed.lon) * cosLat
+      };
+    }
+    anchorTIdx = currentTIdx;
+  }
+
   function refreshActiveMeteogram() {
-    if (!windField || !trajectories.length) {
-      activeMeteogram = null;
+    if (!windField || !trajectories.length || !meteogramOpen) {
+      if (!meteogramOpen) activeMeteogram = null;
       return;
     }
     var selLL = seedLatLon(selectedParcelIdx);
@@ -353,17 +452,17 @@
       var ll = seedLatLon(idx);
       return Engine.computeSingleTrajectory(windField, ll.lat, ll.lon, anchorTIdx, physOpts);
     });
-    refreshActiveMeteogram();
+    if (meteogramOpen) refreshActiveMeteogram();
   }
 
   function selectParcel(idx) {
     selectedParcelIdx = Math.max(0, Math.min(seedOffsets.length - 1, idx));
     parcelSelectEl.value = String(selectedParcelIdx);
-    refreshActiveMeteogram();
+    if (meteogramOpen) refreshActiveMeteogram();
     drawAll();
   }
 
-  function placeParcelAtMapCenter() {
+  function resetParcelToMapCenter() {
     if (!windField) return;
     var rDeg = defaultCircleRadiusDeg();
     var padLat = Math.max(rDeg * 1.2, windField.dLat * 0.35);
@@ -376,8 +475,7 @@
     initCircularOffsets(rDeg);
     recomputeAllTrajectories();
     updateTimelineUI(currentTIdx);
-    log('Anchored 3D parcel cluster at map center, tIdx=' + anchorTIdx +
-      ' (' + centerSeed.lat.toFixed(2) + '°, ' + centerSeed.lon.toFixed(2) + '°, ' + windField.level + ')', 'log-ok');
+    log('Reset circular parcel at map center, tIdx=' + anchorTIdx);
   }
 
   function renderColorbar() {
@@ -441,25 +539,24 @@
     }
   }
 
-  // --- 4. FIXED & DOMAIN-CLIPPED MARCHING SQUARES CONTOUR ENGINE ---
-  // Case 12 (0b1100: top corners >= lvl, bottom corners < lvl) crosses LEFT (3) and RIGHT (1) edges: [[3, 1]]!
+  // --- 5. DOMAIN-CLIPPED MARCHING SQUARES CONTOUR ENGINE ---
   var MS_EDGES = [
-    [],             // 0: 0000
-    [[3, 0]],       // 1: 0001 (BL)
-    [[0, 1]],       // 2: 0010 (BR)
-    [[3, 1]],       // 3: 0011 (BL + BR)
-    [[1, 2]],       // 4: 0100 (TR)
-    [[3, 2], [0, 1]], // 5: 0101 (saddle)
-    [[0, 2]],       // 6: 0110 (BR + TR)
-    [[3, 2]],       // 7: 0111
-    [[2, 3]],       // 8: 1000 (TL)
-    [[0, 2]],       // 9: 1001 (BL + TL)
-    [[3, 0], [1, 2]], // 10: 1010 (saddle)
-    [[1, 2]],       // 11: 1011
-    [[3, 1]],       // 12: 1100 (TL + TR -> horizontal left-to-right edge crossing!)
-    [[0, 1]],       // 13: 1101
-    [[3, 0]],       // 14: 1110
-    []              // 15: 1111
+    [],               // 0
+    [[3, 0]],         // 1
+    [[0, 1]],         // 2
+    [[3, 1]],         // 3
+    [[1, 2]],         // 4
+    [[3, 2], [0, 1]], // 5
+    [[0, 2]],         // 6
+    [[3, 2]],         // 7
+    [[2, 3]],         // 8
+    [[0, 2]],         // 9
+    [[3, 0], [1, 2]], // 10
+    [[1, 2]],         // 11
+    [[3, 1]],         // 12
+    [[0, 1]],         // 13
+    [[3, 0]],         // 14
+    []                // 15
   ];
 
   function clamp01(v) {
@@ -480,7 +577,6 @@
     var placedLabels = [];
     var W = canvas.width, H = canvas.height;
 
-    // Hard clip all contour strokes & labels strictly inside the projected model domain box
     var clipNW = project(wf.maxLat, wf.minLon);
     var clipSE = project(wf.minLat, wf.maxLon);
     var maxCellPxSpan = Math.max(80, subLon * view.scale * 4.5);
@@ -670,11 +766,85 @@
     ctx.closePath();
   }
 
-  // --- 5. TWO-TRACK INTERACTIVE ALONG-PARCEL METEOGRAM RENDERER ---
+  // --- 6. MOVABLE & RESIZABLE TWO-TRACK METEOGRAM WINDOW ---
+  var meteogramPanel = document.getElementById('meteogramPanel');
+  var meteoDragBar = document.getElementById('meteoDragBar');
   var meteoCanvas = document.getElementById('meteoCanvas');
   var mCtx = meteoCanvas.getContext('2d');
   var meteoReadoutEl = document.getElementById('meteoReadout');
   var meteoChartBox = { x0: 48, x1: 790, tMin: 0, tMax: 335 };
+  var meteoGeomInitialized = false;
+  var meteoWinAction = null; // { type: 'move'|'resize', dir, startX, startY, left, top, width, height }
+
+  var METEO_MIN_W = 440;
+  var METEO_MIN_H = 215;
+
+  function applyMeteoBounds(left, top, width, height) {
+    var maxW = Math.max(METEO_MIN_W, window.innerWidth - 16);
+    var maxH = Math.max(METEO_MIN_H, window.innerHeight - 16);
+    var w = Math.max(METEO_MIN_W, Math.min(maxW, width));
+    var h = Math.max(METEO_MIN_H, Math.min(maxH, height));
+    var l = Math.max(8, Math.min(window.innerWidth - w - 8, left));
+    var t = Math.max(8, Math.min(window.innerHeight - h - 8, top));
+
+    meteogramPanel.style.width = Math.round(w) + 'px';
+    meteogramPanel.style.height = Math.round(h) + 'px';
+    meteogramPanel.style.left = Math.round(l) + 'px';
+    meteogramPanel.style.top = Math.round(t) + 'px';
+  }
+
+  function ensureMeteoWindowGeometry() {
+    if (!meteoGeomInitialized) {
+      var availRightW = window.innerWidth - 384;
+      var initW = availRightW >= METEO_MIN_W ? Math.min(820, availRightW) : Math.min(820, window.innerWidth - 24);
+      var initH = 295;
+      var initLeft = window.innerWidth >= 1080
+        ? Math.max(368, Math.round(368 + (window.innerWidth - 368 - initW) * 0.5))
+        : Math.round((window.innerWidth - initW) * 0.5);
+      var initTop = Math.max(16, window.innerHeight - initH - 118);
+      applyMeteoBounds(initLeft, initTop, initW, initH);
+      meteoGeomInitialized = true;
+    } else {
+      var r = meteogramPanel.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        applyMeteoBounds(r.left, r.top, r.width, r.height);
+      }
+    }
+  }
+
+  meteoDragBar.addEventListener('mousedown', function (e) {
+    if (e.target.closest('button, select, input, .info-icon')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var r = meteogramPanel.getBoundingClientRect();
+    meteoWinAction = {
+      type: 'move',
+      startX: e.clientX,
+      startY: e.clientY,
+      left: r.left,
+      top: r.top,
+      width: r.width,
+      height: r.height
+    };
+  });
+
+  document.querySelectorAll('.meteo-resize-handle').forEach(function (handle) {
+    handle.addEventListener('mousedown', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      var r = meteogramPanel.getBoundingClientRect();
+      meteoWinAction = {
+        type: 'resize',
+        dir: handle.getAttribute('data-dir') || 'se',
+        startX: e.clientX,
+        startY: e.clientY,
+        left: r.left,
+        top: r.top,
+        width: r.width,
+        height: r.height
+      };
+    });
+  });
 
   function getMeteoTimeBounds() {
     if (!windField) return { tStart: 0, tEnd: 335 };
@@ -682,7 +852,7 @@
     if (meteoSpanHrs >= 330) return { tStart: 0, tEnd: numT - 1 };
 
     var centerIdx = (meteoCenterMode === 'active') ? currentTIdx : anchorTIdx;
-    var half = meteoSpanHrs; // ±24h, ±48h, ±72h, ±168h
+    var half = meteoSpanHrs;
     var tStart = Math.max(0, centerIdx - half);
     var tEnd = Math.min(numT - 1, centerIdx + half);
 
@@ -720,12 +890,11 @@
   }
 
   function drawMeteogram() {
-    var panel = document.getElementById('meteogramPanel');
     if (!meteogramOpen || !activeMeteogram || !windField) return;
 
     var rect = meteoCanvas.getBoundingClientRect();
-    var cssW = Math.max(320, Math.round(rect.width || 820));
-    var cssH = Math.max(180, Math.round(rect.height || 215));
+    var cssW = Math.max(320, Math.round(rect.width || 760));
+    var cssH = Math.max(130, Math.round(rect.height || 200));
     var dpr = Math.min(2, window.devicePixelRatio || 1);
 
     if (meteoCanvas.width !== Math.round(cssW * dpr) || meteoCanvas.height !== Math.round(cssH * dpr)) {
@@ -740,9 +909,9 @@
 
     var padL = 48, padR = 48, padT = 13, padB = 22, gapMid = 16;
     var plotW = cssW - padL - padR;
-    var availH = cssH - padT - padB - gapMid;
-    var h1 = Math.round(availH * 0.53); // Track 1: Vertical Pressure / Altitude
-    var h2 = availH - h1;               // Track 2: T/Td or Speed/Dist + Precip
+    var availH = Math.max(80, cssH - padT - padB - gapMid);
+    var h1 = Math.round(availH * 0.53);
+    var h2 = availH - h1;
     var y1Top = padT, y1Bot = y1Top + h1;
     var y2Top = y1Bot + gapMid, y2Bot = y2Top + h2;
 
@@ -761,12 +930,10 @@
 
     var s = activeMeteogram.series;
 
-    // Track backgrounds
     mCtx.fillStyle = '#0a1324';
     mCtx.fillRect(padL, y1Top, plotW, h1);
     mCtx.fillRect(padL, y2Top, plotW, h2);
 
-    // 1. Convective Updraft Highlight Columns across Track 1
     for (var tc = tStart; tc <= tEnd; tc++) {
       if (activeMeteogram.convecting[tc]) {
         var cx0 = tToX(Math.max(tStart, tc - 0.5));
@@ -776,8 +943,7 @@
       }
     }
 
-    // 2. Track 1 Isobaric Grid Lines & Left/Right Labels (hPa & ~km)
-    var pLevels = [1000, 850, 700, 500, 350, 250];
+    var pLevels = h1 >= 95 ? [1000, 850, 700, 500, 350, 250] : [1000, 700, 500, 250];
     var zApprox = { 1000: '0.1km', 850: '1.5km', 700: '3.0km', 500: '5.6km', 350: '8.1km', 250: '10.4km' };
     mCtx.font = '9.5px sans-serif';
     mCtx.strokeStyle = 'rgba(51, 65, 85, 0.45)';
@@ -794,7 +960,6 @@
       mCtx.fillText(zApprox[pl], padL + plotW + 5, py + 3);
     });
 
-    // Surface Pressure Floor Polygon in Track 1
     mCtx.save();
     mCtx.beginPath();
     var startedSfc = false;
@@ -814,7 +979,6 @@
     }
     mCtx.restore();
 
-    // Non-Convective Ghost Baseline Curve (dashed) when Convection is ON
     if (s.pNoConvHpa) {
       mCtx.save();
       mCtx.strokeStyle = 'rgba(148, 163, 184, 0.65)';
@@ -833,7 +997,6 @@
       mCtx.restore();
     }
 
-    // Active Parcel Vertical Pressure Curve (colored gold/orange during convection, cyan-green otherwise)
     mCtx.save();
     mCtx.lineWidth = 2.2;
     mCtx.strokeStyle = '#38bdf8';
@@ -848,7 +1011,6 @@
     }
     mCtx.stroke();
 
-    // Highlight convective ascent segments in bright orange
     mCtx.strokeStyle = '#fb923c';
     mCtx.lineWidth = 2.8;
     mCtx.beginPath();
@@ -861,16 +1023,15 @@
     mCtx.stroke();
     mCtx.restore();
 
-    // Track 1 Header Label
     mCtx.font = 'bold 10px sans-serif';
     mCtx.fillStyle = '#e2e8f0';
     mCtx.textAlign = 'left';
+    var modeTag = enableVertical3D ? '' : '  [Constant Level — Enable 3D Vertical to see ascent/descent]';
     mCtx.fillText(
-      'VERTICAL: Pressure (hPa) & Alt (km)' + (s.pNoConvHpa ? '  [Dashed = No-Convection Baseline]' : ''),
+      'VERTICAL: Pressure (hPa) & Alt (km)' + (s.pNoConvHpa ? '  [Dashed = No-Convection Baseline]' : modeTag),
       padL + 6, y1Top + 12
     );
 
-    // 3. Track 2: Precip Bars + (Thermo T/Td OR Kinematic Speed/Distance)
     var barW = Math.max(1.5, (plotW / tSpan) * 0.72);
     for (var tpr = tStart; tpr <= tEnd; tpr++) {
       var pr = s.prcp[tpr];
@@ -899,7 +1060,6 @@
         return y2Bot - ((valDisp - minT) / (maxT - minT)) * h2;
       }
 
-      // Horizontal grid + freezing line
       mCtx.strokeStyle = 'rgba(51, 65, 85, 0.42)';
       mCtx.lineWidth = 0.8;
       mCtx.font = '9.5px sans-serif';
@@ -922,7 +1082,6 @@
         mCtx.restore();
       }
 
-      // Dewpoint curve (#4ade80) & Temperature curve (#fb7185)
       function drawTSeries(arrC, color) {
         mCtx.strokeStyle = color;
         mCtx.lineWidth = 1.9;
@@ -939,7 +1098,6 @@
       drawTSeries(s.td, '#4ade80');
       drawTSeries(s.temp, '#fb7185');
 
-      // Right axis label for Precip Rate
       mCtx.fillStyle = '#4ade80';
       mCtx.textAlign = 'left';
       mCtx.fillText('15mm/h', padL + plotW + 4, y2Top + 10);
@@ -951,7 +1109,6 @@
       mCtx.fillStyle = '#4ade80';
       mCtx.fillText('Dewpoint & Precip Bars', padL + 42, y2Top + 12);
     } else {
-      // Kinematic Track: Wind/Ground Speed (kt, left) & Cumulative Distance from Seed (km, right)
       var maxSpd = 30, maxDist = 500;
       for (var tk = tStart; tk <= tEnd; tk++) {
         if (!isNaN(s.wspdKt[tk]) && s.wspdKt[tk] > maxSpd) maxSpd = s.wspdKt[tk];
@@ -978,7 +1135,6 @@
         mCtx.fillText(Math.round(frac * maxDist) + 'km', padL + plotW + 4, gyk + 3);
       }
 
-      // Distance curve (#c084fc)
       mCtx.strokeStyle = '#c084fc';
       mCtx.lineWidth = 1.7;
       mCtx.beginPath();
@@ -991,7 +1147,6 @@
       }
       mCtx.stroke();
 
-      // Speed curve (#38bdf8)
       mCtx.strokeStyle = '#38bdf8';
       mCtx.lineWidth = 1.9;
       mCtx.beginPath();
@@ -1012,7 +1167,6 @@
       mCtx.fillText('& Distance from Seed (km)', padL + 132, y2Top + 12);
     }
 
-    // 4. Time X-Axis Ticks & Vertical Reference Markers (Now, Seed t0, Active Slider t, Hover)
     var tickStepHrs = tSpan <= 54 ? 6 : (tSpan <= 110 ? 12 : (tSpan <= 200 ? 24 : 48));
     mCtx.font = '9.5px sans-serif';
     mCtx.textAlign = 'center';
@@ -1059,7 +1213,6 @@
     drawVMarker(anchorTIdx, '#4ade80', [4, 3], 'SEED t₀');
     drawVMarker(currentTIdx, '#facc15', null, null);
 
-    // Active playhead dot on Track 1 pressure curve
     if (currentTIdx >= tStart && currentTIdx <= tEnd && !isNaN(s.pHpa[currentTIdx])) {
       var cxCur = tToX(currentTIdx), cyCur = pToY1(s.pHpa[currentTIdx]);
       mCtx.beginPath();
@@ -1075,7 +1228,6 @@
       drawVMarker(meteoHoverTIdx, 'rgba(248, 250, 252, 0.45)', [2, 2], null);
     }
 
-    // Track borders
     mCtx.strokeStyle = '#293b56';
     mCtx.lineWidth = 1;
     mCtx.strokeRect(padL, y1Top, plotW, h1);
@@ -1085,7 +1237,6 @@
     updateMeteoReadout(meteoHoverTIdx !== null ? meteoHoverTIdx : currentTIdx);
   }
 
-  // Meteogram Canvas Mouse Scrubbing & Wheel Zoom
   var meteoScrubbing = false;
   function xToMeteoTIdx(clientX) {
     var rect = meteoCanvas.getBoundingClientRect();
@@ -1096,6 +1247,7 @@
 
   meteoCanvas.addEventListener('mousedown', function (e) {
     if (!windField) return;
+    e.stopPropagation();
     meteoScrubbing = true;
     var idx = xToMeteoTIdx(e.clientX);
     timeSlider.value = idx;
@@ -1103,7 +1255,7 @@
   });
 
   meteoCanvas.addEventListener('mousemove', function (e) {
-    if (!windField) return;
+    if (!windField || meteoWinAction) return;
     var idx = xToMeteoTIdx(e.clientX);
     meteoHoverTIdx = idx;
     if (meteoScrubbing) {
@@ -1118,8 +1270,6 @@
     meteoHoverTIdx = null;
     drawMeteogram();
   });
-
-  window.addEventListener('mouseup', function () { meteoScrubbing = false; });
 
   meteoCanvas.addEventListener('wheel', function (e) {
     e.preventDefault();
@@ -1136,7 +1286,7 @@
     drawMeteogram();
   }, { passive: false });
 
-  // --- 6. MAIN MAP CANVAS COMPOSITOR ---
+  // --- 7. MAIN MAP CANVAS COMPOSITOR ---
   function drawCulledFeatures(features, vb, isPoly, fillColor, strokeColor, lineWidth) {
     if (!features || !features.length) return;
     if (fillColor) ctx.fillStyle = fillColor;
@@ -1394,16 +1544,15 @@
 
     if (!trajectories.length) return;
 
-    // Draw trajectory paths (always show selected parcel's trajectory subtly when meteogram is open, or all paths when toggled on)
     for (var i = 0; i < trajectories.length; i++) {
-      var isSel = (i === selectedParcelIdx);
-      if (!showPaths && !(meteogramOpen && isSel)) continue;
+      var isSel = (i === selectedParcelIdx) && meteogramOpen;
+      if (!showPaths && !isSel) continue;
 
       var tr = trajectories[i];
 
       ctx.save();
-      ctx.strokeStyle = isSel ? 'rgba(216, 180, 254, 0.92)' : 'rgba(192, 132, 252, 0.68)';
-      ctx.lineWidth = isSel ? 2.2 : 1.3;
+      ctx.strokeStyle = isSel ? 'rgba(216, 180, 254, 0.92)' : 'rgba(192, 132, 252, 0.72)';
+      ctx.lineWidth = isSel ? 2.2 : 1.35;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
       for (var tb = anchorTIdx; tb >= 0; tb--) {
@@ -1416,8 +1565,8 @@
       ctx.restore();
 
       ctx.save();
-      ctx.strokeStyle = isSel ? '#facc15' : 'rgba(251, 146, 60, 0.80)';
-      ctx.lineWidth = isSel ? 2.4 : 1.5;
+      ctx.strokeStyle = isSel ? '#facc15' : 'rgba(251, 146, 60, 0.82)';
+      ctx.lineWidth = isSel ? 2.4 : 1.55;
       ctx.beginPath();
       for (var tf = anchorTIdx; tf < tr.length; tf++) {
         var pf = project(tr[tf].lat, tr[tf].lon);
@@ -1429,6 +1578,36 @@
       ctx.restore();
     }
 
+    // Ghost Seed Origin Marker when viewing away from anchorTIdx (t != t0)
+    var atSeedTime = (currentTIdx === anchorTIdx);
+    if (!atSeedTime) {
+      ctx.save();
+      ctx.globalAlpha = 0.42;
+      if (seedOffsets.length > RING_COUNT) {
+        var seedRingPts = [];
+        for (var sr = 1; sr <= RING_COUNT; sr++) {
+          var srLL = seedLatLon(sr);
+          seedRingPts.push(project(srLL.lat, srLL.lon));
+        }
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 3]);
+        traceSmoothClosedRing(seedRingPts);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      var cpGhost = project(centerSeed.lat, centerSeed.lon);
+      ctx.beginPath();
+      ctx.arc(cpGhost[0], cpGhost[1], 6.0, 0, Math.PI * 2);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fill();
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Active Green Parcel Polygon Ring at currentTIdx (click & drag inside to move!)
     if (trajectories.length > RING_COUNT) {
       var ringPts = [];
       for (var rIdx = 1; rIdx <= RING_COUNT; rIdx++) {
@@ -1436,45 +1615,21 @@
         ringPts.push(project(rPt.lat, rPt.lon));
       }
       ctx.save();
-      ctx.fillStyle = 'rgba(34, 197, 94, 0.20)';
+      ctx.fillStyle = 'rgba(34, 197, 94, 0.25)';
       ctx.strokeStyle = '#4ade80';
-      ctx.lineWidth = 2.0;
+      ctx.lineWidth = 2.1;
       traceSmoothClosedRing(ringPts);
       ctx.fill();
       ctx.stroke();
       ctx.restore();
     }
 
-    // Draggable Seed Nodes & Center Handle (at Seed t0)
-    var atSeedTime = (currentTIdx === anchorTIdx);
-    ctx.save();
-    ctx.globalAlpha = atSeedTime ? 1.0 : 0.42;
-    for (var s = 1; s < seedOffsets.length; s++) {
-      var sLL = seedLatLon(s);
-      var sp = project(sLL.lat, sLL.lon);
-      ctx.beginPath();
-      ctx.arc(sp[0], sp[1], 4.2, 0, Math.PI * 2);
-      ctx.fillStyle = s === selectedParcelIdx ? '#facc15' : '#f8fafc';
-      ctx.fill();
-      ctx.lineWidth = 1.6;
-      ctx.strokeStyle = '#0284c7';
-      ctx.stroke();
-    }
-    var cpH = project(centerSeed.lat, centerSeed.lon);
-    ctx.beginPath();
-    ctx.arc(cpH[0], cpH[1], 7.5, 0, Math.PI * 2);
-    ctx.fillStyle = '#38bdf8';
-    ctx.fill();
-    ctx.lineWidth = 2.3;
-    ctx.strokeStyle = selectedParcelIdx === 0 ? '#facc15' : '#ffffff';
-    ctx.stroke();
-    ctx.restore();
-
-    // Active Parcel Positions at Time t (with gold selection halo + orange convective glow)
+    // Active Green Parcel Center Hub & Rim Dots
     for (var a = 0; a < trajectories.length; a++) {
       var apt = trajectories[a][currentTIdx];
       var ap = project(apt.lat, apt.lon);
-      var isSelected = (a === selectedParcelIdx);
+      var isCenter = (a === 0);
+      var showSelectedHalo = meteogramOpen && (a === selectedParcelIdx);
 
       if (apt.convecting) {
         ctx.beginPath();
@@ -1483,7 +1638,7 @@
         ctx.fill();
       }
 
-      if (isSelected) {
+      if (showSelectedHalo) {
         ctx.beginPath();
         ctx.arc(ap[0], ap[1], 8.2, 0, Math.PI * 2);
         ctx.strokeStyle = '#facc15';
@@ -1492,19 +1647,93 @@
       }
 
       ctx.beginPath();
-      ctx.arc(ap[0], ap[1], isSelected ? 5.0 : 4.0, 0, Math.PI * 2);
-      ctx.fillStyle = apt.clipped ? '#ef4444' : (apt.convecting ? '#fb923c' : (isSelected ? '#facc15' : '#22c55e'));
+      ctx.arc(ap[0], ap[1], isCenter ? 5.2 : 3.8, 0, Math.PI * 2);
+      ctx.fillStyle = apt.clipped
+        ? '#ef4444'
+        : (apt.convecting ? '#fb923c' : (showSelectedHalo ? '#facc15' : (isCenter ? '#38bdf8' : '#22c55e')));
       ctx.fill();
-      ctx.lineWidth = 1.3;
+      ctx.lineWidth = isCenter ? 1.8 : 1.25;
       ctx.strokeStyle = '#ffffff';
       ctx.stroke();
     }
   }
 
-  // --- 7. INTERACTION, PARCEL CLICK SELECTION & POINT INSPECTOR ---
+  // --- 8. SHAPE-PRESERVING PARCEL HIT-TESTING, DRAG, RESIZE & MAP PAN ---
   var dragState = null;
   var inspCoords = document.getElementById('inspCoords');
   var inspData = document.getElementById('inspData');
+
+  function pointInPolygon(x, y, polyPts) {
+    var inside = false;
+    for (var i = 0, j = polyPts.length - 1; i < polyPts.length; j = i++) {
+      var xi = polyPts[i][0], yi = polyPts[i][1];
+      var xj = polyPts[j][0], yj = polyPts[j][1];
+      var intersect = ((yi > y) !== (yj > y)) &&
+        (x < (xj - xi) * (y - yi) / ((yj - yi) || 1e-9) + xi);
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  /**
+   * Determines what part of the parcel (if any) is under screen coordinates (mx, my):
+   * - 'rim': individual outer ring dot (only when zoomed in enough that rim dots don't overlap center!)
+   * - 'move-active': interior or center of the green parcel (drags whole green parcel, preserving shape)
+   * - 'move-seed': ghost blue seed origin handle when viewing t != t0
+   */
+  function hitTestParcelOnMap(mx, my) {
+    if (!windField || !trajectories.length) return null;
+
+    var cAct = trajectories[0][currentTIdx];
+    var cpAct = project(cAct.lat, cAct.lon);
+    var distCenter = Math.hypot(mx - cpAct[0], my - cpAct[1]);
+
+    var ringScreen = [];
+    var avgRimRadiusPx = 0;
+    for (var i = 1; i < trajectories.length; i++) {
+      var pt = trajectories[i][currentTIdx];
+      var sp = project(pt.lat, pt.lon);
+      ringScreen.push(sp);
+      avgRimRadiusPx += Math.hypot(sp[0] - cpAct[0], sp[1] - cpAct[1]);
+    }
+    avgRimRadiusPx /= Math.max(1, ringScreen.length);
+
+    // 1. Center hub always translates the entire green parcel while preserving shape
+    if (distCenter <= 9) {
+      return { action: 'move-active', parcelIdx: 0 };
+    }
+
+    // 2. When zoomed in enough that rim dots are clearly separated (>=15px radius), allow rim reshaping
+    if (avgRimRadiusPx >= 15) {
+      var bestIdx = -1, bestD = 8.5;
+      for (var r = 0; r < ringScreen.length; r++) {
+        var d = Math.hypot(mx - ringScreen[r][0], my - ringScreen[r][1]);
+        if (d <= bestD) {
+          bestD = d;
+          bestIdx = r + 1;
+        }
+      }
+      if (bestIdx > 0) {
+        return { action: 'rim', parcelIdx: bestIdx };
+      }
+    }
+
+    // 3. Anywhere inside the green parcel polygon (or within compact cluster radius when zoomed out) moves it!
+    if ((ringScreen.length >= 3 && pointInPolygon(mx, my, ringScreen)) ||
+        distCenter <= Math.max(12, avgRimRadiusPx + 4)) {
+      return { action: 'move-active', parcelIdx: 0 };
+    }
+
+    // 4. Ghost blue seed origin handle (when viewing t != t0)
+    if (currentTIdx !== anchorTIdx) {
+      var cpSeed = project(centerSeed.lat, centerSeed.lon);
+      if (Math.hypot(mx - cpSeed[0], my - cpSeed[1]) <= 10) {
+        return { action: 'move-seed', parcelIdx: 0 };
+      }
+    }
+
+    return null;
+  }
 
   function updateInspector(lat, lon) {
     inspCoords.textContent = 'Lat: ' + lat.toFixed(2) + '°, Lon: ' + lon.toFixed(2) + '°';
@@ -1539,70 +1768,172 @@
   }
 
   canvas.addEventListener('mousedown', function (e) {
+    if (e.button !== 0) return;
     var mx = e.clientX, my = e.clientY;
-    if (windField) {
-      // 1. Check center seed handle
-      var ch = project(centerSeed.lat, centerSeed.lon);
-      if (Math.hypot(mx - ch[0], my - ch[1]) <= 12) {
-        selectParcel(0);
-        dragState = { mode: 'center' };
+    var clickLL = unproject(mx, my);
+    var hit = hitTestParcelOnMap(mx, my);
+
+    if (hit) {
+      if (hit.action === 'move-active') {
+        var cAct = trajectories[0][currentTIdx];
+        dragState = {
+          mode: 'move-active',
+          moved: false,
+          parcelIdx: hit.parcelIdx,
+          startX: mx,
+          startY: my,
+          grabDLat: cAct.lat - clickLL.lat,
+          grabDLon: cAct.lon - clickLL.lon
+        };
+        canvas.style.cursor = 'grabbing';
         return;
       }
-      // 2. Check individual seed nodes (allows dragging + selecting)
-      for (var i = 1; i < seedOffsets.length; i++) {
-        var sLL = seedLatLon(i);
-        var sp = project(sLL.lat, sLL.lon);
-        if (Math.hypot(mx - sp[0], my - sp[1]) <= 9) {
-          selectParcel(i);
-          dragState = { mode: 'seed', seedIdx: i };
-          return;
-        }
+      if (hit.action === 'rim') {
+        dragState = {
+          mode: 'rim',
+          moved: false,
+          seedIdx: hit.parcelIdx,
+          startX: mx,
+          startY: my
+        };
+        canvas.style.cursor = 'crosshair';
+        return;
       }
-      // 3. Check active advected green parcel dots at currentTIdx (click to inspect in meteogram!)
-      for (var a = 0; a < trajectories.length; a++) {
-        var apt = trajectories[a][currentTIdx];
-        var ap = project(apt.lat, apt.lon);
-        if (Math.hypot(mx - ap[0], my - ap[1]) <= 10) {
-          setMeteogramOpen(true);
-          selectParcel(a);
-          return;
-        }
+      if (hit.action === 'move-seed') {
+        dragState = {
+          mode: 'move-seed',
+          moved: false,
+          startX: mx,
+          startY: my,
+          grabDLat: centerSeed.lat - clickLL.lat,
+          grabDLon: centerSeed.lon - clickLL.lon
+        };
+        canvas.style.cursor = 'grabbing';
+        return;
       }
     }
+
     dragState = {
       mode: 'pan',
+      moved: false,
       startX: mx,
       startY: my,
       startMercY: mercY(view.lat),
       startLon: view.lon
     };
+    canvas.style.cursor = 'grabbing';
   });
 
   window.addEventListener('mousemove', function (e) {
+    // 1. Handle Meteogram Window Move / Resize first if active
+    if (meteoWinAction) {
+      var dx = e.clientX - meteoWinAction.startX;
+      var dy = e.clientY - meteoWinAction.startY;
+      if (meteoWinAction.type === 'move') {
+        applyMeteoBounds(
+          meteoWinAction.left + dx,
+          meteoWinAction.top + dy,
+          meteoWinAction.width,
+          meteoWinAction.height
+        );
+      } else {
+        var dir = meteoWinAction.dir;
+        var nLeft = meteoWinAction.left;
+        var nTop = meteoWinAction.top;
+        var nW = meteoWinAction.width;
+        var nH = meteoWinAction.height;
+
+        if (dir.indexOf('e') >= 0) {
+          nW = Math.max(METEO_MIN_W, meteoWinAction.width + dx);
+        }
+        if (dir.indexOf('s') >= 0) {
+          nH = Math.max(METEO_MIN_H, meteoWinAction.height + dy);
+        }
+        if (dir.indexOf('w') >= 0) {
+          var maxLeft = meteoWinAction.left + meteoWinAction.width - METEO_MIN_W;
+          nLeft = Math.max(8, Math.min(maxLeft, meteoWinAction.left + dx));
+          nW = meteoWinAction.width + (meteoWinAction.left - nLeft);
+        }
+        applyMeteoBounds(nLeft, nTop, nW, nH);
+        drawMeteogram();
+      }
+      return;
+    }
+
     var ll = unproject(e.clientX, e.clientY);
     updateInspector(ll.lat, ll.lon);
 
-    if (!dragState) return;
+    // 2. Dynamic hover cursor cues when not dragging
+    if (!dragState) {
+      if (e.target === canvas) {
+        var hoverHit = hitTestParcelOnMap(e.clientX, e.clientY);
+        if (!hoverHit) canvas.style.cursor = 'grab';
+        else if (hoverHit.action === 'rim') canvas.style.cursor = 'crosshair';
+        else canvas.style.cursor = 'move';
+      }
+      return;
+    }
+
+    var movePx = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
+
     if (dragState.mode === 'pan') {
       view.lon = dragState.startLon - (e.clientX - dragState.startX) / view.scale;
       var nextMercY = dragState.startMercY + (e.clientY - dragState.startY) / view.scale;
       view.lat = Math.max(-75, Math.min(78, invMercY(nextMercY)));
       drawAll();
-    } else if (dragState.mode === 'center') {
-      centerSeed.lat = ll.lat;
-      centerSeed.lon = ll.lon;
+    } else if (dragState.mode === 'move-active') {
+      if (movePx < 2 && !dragState.moved) return;
+      if (!dragState.moved) {
+        // Freeze exact current deformed/custom green parcel shape at currentTIdx on first drag pixel!
+        snapshotActiveParcelShapeAtCurrentT();
+        dragState.moved = true;
+      }
+      centerSeed.lat = Math.max(windField.minLat + 0.3, Math.min(windField.maxLat - 0.3, ll.lat + dragState.grabDLat));
+      centerSeed.lon = Math.max(windField.minLon + 0.3, Math.min(windField.maxLon - 0.3, ll.lon + dragState.grabDLon));
+      recomputeAllTrajectories();
+      updateTimelineUI(currentTIdx);
+    } else if (dragState.mode === 'move-seed') {
+      if (movePx < 2 && !dragState.moved) return;
+      dragState.moved = true;
+      centerSeed.lat = Math.max(windField.minLat + 0.3, Math.min(windField.maxLat - 0.3, ll.lat + dragState.grabDLat));
+      centerSeed.lon = Math.max(windField.minLon + 0.3, Math.min(windField.maxLon - 0.3, ll.lon + dragState.grabDLon));
       recomputeAllTrajectories();
       drawAll();
-    } else if (dragState.mode === 'seed') {
+    } else if (dragState.mode === 'rim') {
+      if (movePx < 2 && !dragState.moved) return;
+      if (!dragState.moved) {
+        // Preserve all sibling rim positions at currentTIdx while reshaping this single rim node
+        if (currentTIdx !== anchorTIdx) snapshotActiveParcelShapeAtCurrentT();
+        dragState.moved = true;
+      }
       var cosSeed = Math.max(0.2, Math.cos(centerSeed.lat * DEG2RAD));
       seedOffsets[dragState.seedIdx].dyDeg = ll.lat - centerSeed.lat;
       seedOffsets[dragState.seedIdx].dxDeg = (ll.lon - centerSeed.lon) * cosSeed;
+      // Never auto-open the meteogram on resize/reshape!
       recomputeAllTrajectories();
-      drawAll();
+      updateTimelineUI(currentTIdx);
     }
   });
 
-  window.addEventListener('mouseup', function () { dragState = null; });
+  window.addEventListener('mouseup', function (e) {
+    if (meteoWinAction) {
+      meteoWinAction = null;
+      return;
+    }
+    if (dragState) {
+      // If meteogram is ALREADY open and user simply clicked a parcel dot without dragging, select it
+      if (!dragState.moved && meteogramOpen && (dragState.mode === 'rim' || dragState.mode === 'move-active')) {
+        var idx = dragState.mode === 'rim' ? dragState.seedIdx : (dragState.parcelIdx || 0);
+        selectParcel(idx);
+      }
+      dragState = null;
+      if (e.target === canvas) {
+        var h = hitTestParcelOnMap(e.clientX, e.clientY);
+        canvas.style.cursor = !h ? 'grab' : (h.action === 'rim' ? 'crosshair' : 'move');
+      }
+    }
+    meteoScrubbing = false;
+  });
 
   canvas.addEventListener('wheel', function (e) {
     e.preventDefault();
@@ -1620,32 +1951,39 @@
   function resizeCanvas() {
     canvas.width = window.innerWidth;
     canvas.height = window.innerHeight;
+    if (meteogramOpen) ensureMeteoWindowGeometry();
     drawAll();
-    drawMeteogram();
+    if (meteogramOpen) drawMeteogram();
   }
   window.addEventListener('resize', resizeCanvas);
 
-  // --- 8. UI CONTROLS, 3D/CONVECTION TOGGLES & DATA ORCHESTRATION ---
-  var fetchBtn = document.getElementById('fetchBtn');
+  // --- 9. UI CONTROLS, EXPERIMENTAL TOGGLES & AUTOMATIC DATA LOADING ---
   var modelSelect = document.getElementById('modelSelect');
   var levelSelect = document.getElementById('levelSelect');
   var timeSlider = document.getElementById('timeSlider');
   var playBtn = document.getElementById('playBtn');
   var nowBtn = document.getElementById('nowBtn');
   var seedTimeBtn = document.getElementById('seedTimeBtn');
-  var centerParcelBtn = document.getElementById('centerParcelBtn');
+  var resetParcelBtn = document.getElementById('resetParcelBtn');
   var toggleMeteoBtn = document.getElementById('toggleMeteoBtn');
+  var lblMeteoBtn = document.getElementById('lblMeteoBtn');
   var btnVertical3D = document.getElementById('btnVertical3D');
+  var lblVertical3D = document.getElementById('lblVertical3D');
   var btnConvection = document.getElementById('btnConvection');
+  var lblConvection = document.getElementById('lblConvection');
   var meteoConvBtn = document.getElementById('meteoConvBtn');
   var runBadge = document.getElementById('runBadge');
 
   function setMeteogramOpen(openState) {
-    meteogramOpen = openState;
-    document.getElementById('meteogramPanel').classList.toggle('open', meteogramOpen);
+    meteogramOpen = Boolean(openState);
+    meteogramPanel.classList.toggle('open', meteogramOpen);
     toggleMeteoBtn.classList.toggle('active', meteogramOpen);
+    lblMeteoBtn.textContent = '📈 Meteogram: ' + (meteogramOpen ? 'ON' : 'OFF');
+    if (meteogramOpen) {
+      ensureMeteoWindowGeometry();
+      refreshActiveMeteogram();
+    }
     drawAll();
-    if (meteogramOpen) drawMeteogram();
   }
 
   toggleMeteoBtn.onclick = function () { setMeteogramOpen(!meteogramOpen); };
@@ -1676,22 +2014,23 @@
     };
   });
 
-  function syncConvectionUI() {
-    var active = enableConvection && enableVertical3D;
-    btnConvection.textContent = 'Convection: ' + (active ? 'ON' : 'OFF');
-    btnConvection.classList.toggle('conv-on', active);
-    meteoConvBtn.textContent = '⚡ Conv: ' + (active ? 'ON' : 'OFF');
-    meteoConvBtn.classList.toggle('conv-on', active);
+  function syncExperimentalPhysicsUI() {
+    lblVertical3D.textContent = '3D Vertical: ' + (enableVertical3D ? 'ON' : 'OFF');
+    btnVertical3D.classList.toggle('layer-on', enableVertical3D);
+
+    var convActive = enableConvection && enableVertical3D;
+    lblConvection.textContent = 'Convection: ' + (convActive ? 'ON' : 'OFF');
+    btnConvection.classList.toggle('conv-on', convActive);
+    meteoConvBtn.textContent = '⚡ Conv: ' + (convActive ? 'ON' : 'OFF');
+    meteoConvBtn.classList.toggle('conv-on', convActive);
   }
 
   function toggleConvectionMode() {
-    if (!enableVertical3D) {
+    if (!enableConvection && !enableVertical3D) {
       enableVertical3D = true;
-      btnVertical3D.textContent = '3D Vertical: ON';
-      btnVertical3D.classList.add('layer-on');
     }
     enableConvection = !enableConvection;
-    syncConvectionUI();
+    syncExperimentalPhysicsUI();
     recomputeAllTrajectories();
     drawAll();
   }
@@ -1701,9 +2040,8 @@
 
   btnVertical3D.onclick = function () {
     enableVertical3D = !enableVertical3D;
-    btnVertical3D.textContent = '3D Vertical: ' + (enableVertical3D ? 'ON' : 'ISO');
-    btnVertical3D.classList.toggle('layer-on', enableVertical3D);
-    syncConvectionUI();
+    if (!enableVertical3D) enableConvection = false;
+    syncExperimentalPhysicsUI();
     recomputeAllTrajectories();
     drawAll();
   };
@@ -1724,7 +2062,7 @@
     document.getElementById('seedTick').style.left = ((anchorTIdx / maxIdx) * 100).toFixed(1) + '%';
 
     drawAll();
-    drawMeteogram();
+    if (meteogramOpen) drawMeteogram();
   }
 
   var shadedBtns = document.querySelectorAll('#shadedChips .chip');
@@ -1732,7 +2070,7 @@
     btn.onclick = function () {
       var fld = btn.getAttribute('data-field');
       if (fld === 'pwat' && windField && !windField.hasPwat) {
-        statusBox.innerHTML = '<span style="color:#fbbf24;">PWAT unavailable in current snapshot — click Sync Latest GFS Run.</span>';
+        statusBox.innerHTML = '<span style="color:#fbbf24;">PWAT is unavailable in this GFS snapshot.</span>';
         return;
       }
       if (activeShadedField === fld) {
@@ -1753,7 +2091,7 @@
     useFahrenheit = !useFahrenheit;
     e.target.textContent = useFahrenheit ? '°F' : '°C';
     renderColorbar();
-    drawMeteogram();
+    if (meteogramOpen) drawMeteogram();
   };
 
   function bindLayerToggle(id, getter, setter) {
@@ -1770,7 +2108,7 @@
   bindLayerToggle('btnBarbs', function () { return showWindBarbs; }, function (v) { showWindBarbs = v; });
   bindLayerToggle('btnPaths', function () { return showPaths; }, function (v) { showPaths = v; });
 
-  centerParcelBtn.onclick = function () { placeParcelAtMapCenter(); };
+  resetParcelBtn.onclick = function () { resetParcelToMapCenter(); };
 
   nowBtn.onclick = function () {
     if (!windField) return;
@@ -1800,22 +2138,21 @@
     }
   };
 
-  async function loadModel(keepExistingAnchor, forceRefresh) {
+  async function loadModel(keepExistingAnchor) {
     var modelId = modelSelect.value;
     var level = levelSelect.value;
 
-    fetchBtn.disabled = true;
     if (!windField) {
-      timeReadout.textContent = 'Loading ' + modelId.toUpperCase() + ' 3D Column...';
+      timeReadout.textContent = 'Loading ' + modelId.toUpperCase() + ' ' + level + '...';
     }
-    statusBox.innerHTML = 'Syncing <b>' + modelId.toUpperCase() + ' ' + level + '</b> &amp; 3D atmospheric column...';
+    statusBox.innerHTML = 'Loading <b>' + modelId.toUpperCase() + ' ' + level + '</b> data...';
 
     try {
       var d = await Engine.fetchModelDomain(
-        { modelId: modelId, level: level, forceRefresh: !!forceRefresh },
+        { modelId: modelId, level: level, forceRefresh: false },
         log,
         function (done, total) {
-          timeReadout.textContent = 'Live 3D Fallback (' + done + '/' + total + ' batches)...';
+          timeReadout.textContent = 'Loading GFS (' + done + '/' + total + ')...';
         }
       );
 
@@ -1838,55 +2175,46 @@
       playBtn.disabled = false;
       nowBtn.disabled = false;
       seedTimeBtn.disabled = false;
-      centerParcelBtn.disabled = false;
+      resetParcelBtn.disabled = false;
       toggleMeteoBtn.disabled = false;
 
       var shortRun = (d.cycleTag || '').slice(5);
-      var tagMap = {
-        'pages-cache': 'Pages 3D CDN',
-        'local-cache': 'Browser Cache',
-        'live-fallback': 'Live 3D Fallback'
-      };
-      var badgeTag = tagMap[d.sourceType] || '3D Cached';
-      runBadge.textContent = 'Run: ' + (shortRun || '--') + ' (' + badgeTag + ')';
+      runBadge.textContent = 'GFS ' + (shortRun || '--');
 
       renderColorbar();
-      setMeteogramOpen(meteogramOpen);
       recomputeAllTrajectories();
       updateTimelineUI(currentTIdx);
 
-      statusBox.innerHTML = 'Loaded <b>' + d.modelName + ' 3D Column</b> (' + level + ' seed) — Click any parcel dot or toggle <b>⚡ Convection</b>!';
+      statusBox.innerHTML = '<b>' + d.modelName + ' ' + level + '</b> (' + (shortRun || d.cycleTag) +
+        ') ready. Drag the green parcel or scrub the timeline.';
     } catch (err) {
       var msg = err && err.message ? err.message : String(err);
       log('Load warning: ' + msg, 'log-err');
-      logBox.classList.add('open');
       statusBox.innerHTML = '<span style="color:#f87171;">' + msg + '</span>';
       if (!windField) {
-        timeReadout.textContent = 'Awaiting GFS Snapshot — See Logs';
+        timeReadout.textContent = 'GFS Load Unavailable';
       }
-    } finally {
-      fetchBtn.disabled = false;
     }
   }
 
-  fetchBtn.onclick = function () { loadModel(true, true); };
-  levelSelect.onchange = function () { loadModel(true, false); };
-  modelSelect.onchange = function () { loadModel(true, false); };
+  levelSelect.onchange = function () { loadModel(true); };
+  modelSelect.onchange = function () { loadModel(true); };
 
   window.ModelTracersApp = {
     getSelectedParcelIndex: function () { return selectedParcelIdx; },
     getParcelMeteogram: function () { return activeMeteogram; }
   };
 
-  // Boot sequence
+  // Boot sequence (all experimental modes OFF by default)
   resizeCanvas();
   renderColorbar();
-  syncConvectionUI();
+  syncExperimentalPhysicsUI();
+  setMeteogramOpen(false);
   Engine.loadNaturalEarthBasemap(log).then(function (compiled) {
     if (compiled && compiled.coast && compiled.coast.length) {
       mapData = compiled;
       drawAll();
     }
   });
-  loadModel(false, false);
+  loadModel(false);
 })();
