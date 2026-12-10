@@ -1,0 +1,402 @@
+/**
+ * Scheduled GFS Moisture-Basin Static Binary Builder for GitHub Pages
+ * Zero npm dependencies (Node 20+). Packs 5 pressure/surface levels + column PWAT/MSLP/Precip
+ * into compact little-endian Int16 MTR2 binaries inside ./_site/data/ without committing to Git.
+ */
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+const SITE_DIR = path.resolve('./_site');
+const DATA_DIR = path.join(SITE_DIR, 'data');
+
+const BASIN = {
+  minLat: -10,
+  maxLat: 65,
+  minLon: -165,
+  maxLon: -45,
+  nLat: 21, // 3.75° lat spacing
+  nLon: 29, // ~4.29° lon spacing (609 nodes)
+  label: 'Moisture Basin (10°S–65°N, 165°W–45°W)'
+};
+
+const LEVELS = ['10m', '850hPa', '700hPa', '500hPa', '250hPa'];
+const STATIC_WEB_FILES = ['index.html', 'styles.css', 'engine.js', 'app.js'];
+
+const META_URLS = [
+  'https://api.open-meteo.com/data/ncep_gfs025/static/meta.json',
+  'https://openmeteo.s3.amazonaws.com/data/ncep_gfs025/static/meta.json'
+];
+const GFS_ENDPOINT = 'https://api.open-meteo.com/v1/gfs';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function formatCycleTag(unixSec) {
+  const d = new Date(unixSec * 1000);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const hh = String(Math.floor(d.getUTCHours() / 6) * 6).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}T${hh}Z`;
+}
+
+function fallbackCycleTag() {
+  const lagSec = 4 * 3600 + 15 * 60;
+  return formatCycleTag(Math.floor(Date.now() / 1000) - lagSec);
+}
+
+async function resolveLatestCycleTag() {
+  for (const url of META_URLS) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      if (res.ok) {
+        const meta = await res.json();
+        if (typeof meta.last_run_initialisation_time === 'number') {
+          return formatCycleTag(meta.last_run_initialisation_time);
+        }
+      }
+    } catch (_) { /* try next */ }
+  }
+  return fallbackCycleTag();
+}
+
+async function copyStaticAppFiles() {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  for (const file of STATIC_WEB_FILES) {
+    await fs.copyFile(path.resolve(file), path.join(SITE_DIR, file));
+  }
+  // Prevent Jekyll processing on GitHub Pages
+  await fs.writeFile(path.join(SITE_DIR, '.nojekyll'), '');
+}
+
+async function tryReuseDeployedData(baseUrl, targetCycleTag, allowStaleFallback = false) {
+  if (!baseUrl) return false;
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  try {
+    const manRes = await fetch(`${cleanBase}/data/manifest.json?t=${Date.now()}`, {
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!manRes.ok) return false;
+    const manifest = await manRes.json();
+
+    if (manifest.format !== 'MTR2' || manifest.nLat !== BASIN.nLat || manifest.nLon !== BASIN.nLon) {
+      return false;
+    }
+    if (!allowStaleFallback && manifest.cycleTag !== targetCycleTag) {
+      console.log(`Live Pages cache is ${manifest.cycleTag}; newer GFS run ${targetCycleTag} is available.`);
+      return false;
+    }
+
+    const filesToCopy = [manifest.surfaceFile, ...Object.values(manifest.levelFiles || {})];
+    for (const fname of filesToCopy) {
+      const fRes = await fetch(`${cleanBase}/data/${fname}?t=${Date.now()}`, {
+        signal: AbortSignal.timeout(15000)
+      });
+      if (!fRes.ok) return false;
+      const buf = Buffer.from(await fRes.arrayBuffer());
+      if (buf.byteLength < 1024) return false;
+      await fs.writeFile(path.join(DATA_DIR, fname), buf);
+    }
+
+    await fs.writeFile(path.join(DATA_DIR, 'manifest.json'), JSON.stringify(manifest, null, 2));
+    console.log(`Reused deployed Pages snapshot (${manifest.cycleTag}) in <2s.`);
+    return true;
+  } catch (err) {
+    console.log(`Could not reuse existing Pages data: ${err.message}`);
+    return false;
+  }
+}
+
+async function fetchBatchWithCiRetry(url, batchIdx, totalBatches) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(35000) });
+      if (res.status === 429) {
+        const retryHdr = parseFloat(res.headers.get('Retry-After'));
+        const waitMs = (!Number.isNaN(retryHdr) && retryHdr > 0)
+          ? Math.min(120000, retryHdr * 1000 + 2000)
+          : 65000;
+        console.log(`Batch ${batchIdx + 1}/${totalBatches} hit 429; waiting ${(waitMs / 1000).toFixed(0)}s...`);
+        await sleep(waitMs);
+        continue;
+      }
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(`HTTP ${res.status}: ${txt.slice(0, 140)}`);
+      }
+      return await res.json();
+    } catch (err) {
+      if (attempt === 4) throw err;
+      console.log(`Batch ${batchIdx + 1} error (${err.message}), retry ${attempt + 1}/4...`);
+      await sleep(5000 * (attempt + 1));
+    }
+  }
+}
+
+function safeVal(arr, t, fallback) {
+  if (!arr) return fallback;
+  const v = arr[t];
+  if (v !== null && v !== undefined && !Number.isNaN(v)) return v;
+  if (t > 0 && arr[t - 1] !== null && arr[t - 1] !== undefined) return arr[t - 1];
+  return fallback;
+}
+
+/**
+ * Self-describing MTR2 Little-Endian Int16 binary container:
+ * [0..3]  ASCII "MTR2"
+ * [4..7]  uint32 LE header JSON byte length
+ * [8..]   UTF-8 header JSON + 4-byte alignment padding + contiguous Int16LE field blocks
+ */
+function packMtr2Binary(headerMeta, fieldDefs, floatArrays) {
+  const hdrObj = {
+    ...headerMeta,
+    fields: fieldDefs.map(({ key, scale, offset }) => ({ key, scale, offset }))
+  };
+  const hdrBytes = Buffer.from(JSON.stringify(hdrObj), 'utf8');
+  const hdrLen = hdrBytes.byteLength;
+  const payloadOffset = Math.ceil((8 + hdrLen) / 4) * 4;
+  const totalSamples = floatArrays[0].length;
+  const totalBytes = payloadOffset + fieldDefs.length * totalSamples * 2;
+
+  const buf = new ArrayBuffer(totalBytes);
+  const dv = new DataView(buf);
+  // "MTR2"
+  dv.setUint8(0, 0x4d);
+  dv.setUint8(1, 0x54);
+  dv.setUint8(2, 0x52);
+  dv.setUint8(3, 0x32);
+  dv.setUint32(4, hdrLen, true);
+  new Uint8Array(buf, 8, hdrLen).set(hdrBytes);
+
+  let byteCursor = payloadOffset;
+  for (let f = 0; f < fieldDefs.length; f++) {
+    const { scale, offset } = fieldDefs[f];
+    const src = floatArrays[f];
+    for (let i = 0; i < totalSamples; i++) {
+      const raw = Math.round((src[i] - offset) * scale);
+      const clamped = raw < -32768 ? -32768 : (raw > 32767 ? 32767 : raw);
+      dv.setInt16(byteCursor, clamped, true);
+      byteCursor += 2;
+    }
+  }
+  return Buffer.from(buf);
+}
+
+async function buildFreshGfsSnapshots(cycleTag) {
+  const dLat = (BASIN.maxLat - BASIN.minLat) / (BASIN.nLat - 1);
+  const dLon = (BASIN.maxLon - BASIN.minLon) / (BASIN.nLon - 1);
+
+  const reqLats = [];
+  const reqLons = [];
+  for (let r = 0; r < BASIN.nLat; r++) {
+    const lat = (BASIN.minLat + r * dLat).toFixed(2);
+    for (let c = 0; c < BASIN.nLon; c++) {
+      reqLats.push(lat);
+      reqLons.push((BASIN.minLon + c * dLon).toFixed(2));
+    }
+  }
+
+  // Request all 5 levels + surface/column fields in one unified variable list (28 vars)
+  const varList = [
+    'pressure_msl', 'precipitation', 'total_column_integrated_water_vapour',
+    'wind_speed_10m', 'wind_direction_10m', 'temperature_2m', 'relative_humidity_2m', 'dew_point_2m',
+    'wind_speed_850hPa', 'wind_direction_850hPa', 'geopotential_height_850hPa', 'temperature_850hPa', 'relative_humidity_850hPa',
+    'wind_speed_700hPa', 'wind_direction_700hPa', 'geopotential_height_700hPa', 'temperature_700hPa', 'relative_humidity_700hPa',
+    'wind_speed_500hPa', 'wind_direction_500hPa', 'geopotential_height_500hPa', 'temperature_500hPa', 'relative_humidity_500hPa',
+    'wind_speed_250hPa', 'wind_direction_250hPa', 'geopotential_height_250hPa', 'temperature_250hPa', 'relative_humidity_250hPa'
+  ];
+
+  // 13 batches of 47 coordinates paced 15s apart (~526 weighted calls/min < 600/min limit)
+  const BATCH_SIZE = 47;
+  const STAGGER_MS = 15000;
+  const urls = [];
+  for (let k = 0; k < reqLats.length; k += BATCH_SIZE) {
+    const bLat = reqLats.slice(k, k + BATCH_SIZE).join(',');
+    const bLon = reqLons.slice(k, k + BATCH_SIZE).join(',');
+    urls.push(
+      `${GFS_ENDPOINT}?latitude=${bLat}&longitude=${bLon}` +
+      `&hourly=${varList.join(',')}&wind_speed_unit=ms&timeformat=unixtime` +
+      `&past_days=7&forecast_days=7&timezone=GMT`
+    );
+  }
+
+  console.log(`Fetching GFS Run ${cycleTag}: ${reqLats.length} nodes across ${urls.length} paced batches...`);
+  const flatResults = [];
+  for (let b = 0; b < urls.length; b++) {
+    if (b > 0) await sleep(STAGGER_MS);
+    const res = await fetchBatchWithCiRetry(urls[b], b, urls.length);
+    if (Array.isArray(res)) flatResults.push(...res);
+    else if (res) flatResults.push(res);
+    console.log(`  Loaded batch ${b + 1}/${urls.length} (${flatResults.length}/${reqLats.length} nodes)`);
+  }
+
+  if (flatResults.length !== BASIN.nLat * BASIN.nLon) {
+    throw new Error(`Node count mismatch: expected ${BASIN.nLat * BASIN.nLon}, got ${flatResults.length}`);
+  }
+
+  const times = flatResults[0].hourly.time;
+  const numT = times.length;
+  const numPts = flatResults.length;
+  const totalLen = numPts * numT;
+  const deg2rad = Math.PI / 180;
+
+  // 1. Pack Surface / Column Invariants (surface.bin)
+  const mslp = new Float32Array(totalLen);
+  const prcp = new Float32Array(totalLen);
+  const pwat = new Float32Array(totalLen);
+  const hasPwat = Boolean(flatResults[0].hourly.total_column_integrated_water_vapour);
+
+  for (let idx = 0; idx < numPts; idx++) {
+    const h = flatResults[idx].hourly;
+    const base = idx * numT;
+    let lastP = 1013.2, lastPw = 20;
+    for (let t = 0; t < numT; t++) {
+      lastP = safeVal(h.pressure_msl, t, lastP);
+      lastPw = hasPwat ? Math.max(0, safeVal(h.total_column_integrated_water_vapour, t, lastPw)) : 0;
+      mslp[base + t] = lastP;
+      prcp[base + t] = Math.max(0, safeVal(h.precipitation, t, 0));
+      pwat[base + t] = lastPw;
+    }
+  }
+
+  const commonHeader = {
+    format: 'MTR2',
+    modelId: 'gfs',
+    modelName: 'NOAA GFS',
+    cycleTag,
+    generatedAt: Date.now(),
+    domainLabel: BASIN.label,
+    minLat: BASIN.minLat,
+    maxLat: BASIN.maxLat,
+    minLon: BASIN.minLon,
+    maxLon: BASIN.maxLon,
+    dLat,
+    dLon,
+    nLat: BASIN.nLat,
+    nLon: BASIN.nLon,
+    hasPwat,
+    times
+  };
+
+  const surfaceBuf = packMtr2Binary(
+    { ...commonHeader, kind: 'surface' },
+    [
+      { key: 'mslp', scale: 100, offset: 1000 },
+      { key: 'prcp', scale: 100, offset: 0 },
+      { key: 'pwat', scale: 100, offset: 0 }
+    ],
+    [mslp, prcp, pwat]
+  );
+  await fs.writeFile(path.join(DATA_DIR, 'surface.bin'), surfaceBuf);
+
+  // 2. Pack Each Analysis Level (level-{lvl}.bin)
+  const levelFiles = {};
+  for (const level of LEVELS) {
+    const isSfc = level === '10m';
+    const ghLevel = isSfc ? '500hPa' : level;
+    const spdKey = `wind_speed_${level}`;
+    const dirKey = `wind_direction_${level}`;
+    const ghKey = `geopotential_height_${ghLevel}`;
+    const tempKey = isSfc ? 'temperature_2m' : `temperature_${level}`;
+    const rhKey = isSfc ? 'relative_humidity_2m' : `relative_humidity_${level}`;
+
+    const u = new Float32Array(totalLen);
+    const v = new Float32Array(totalLen);
+    const gh = new Float32Array(totalLen);
+    const temp = new Float32Array(totalLen);
+    const td = new Float32Array(totalLen);
+    const rh = new Float32Array(totalLen);
+
+    for (let idx = 0; idx < numPts; idx++) {
+      const h = flatResults[idx].hourly;
+      const base = idx * numT;
+      let lastS = 0, lastD = 0, lastZ = 5600, lastT = 10, lastRh = 50;
+
+      for (let t = 0; t < numT; t++) {
+        const s = safeVal(h[spdKey], t, lastS); lastS = s;
+        const d = safeVal(h[dirKey], t, lastD); lastD = d;
+        const zM = safeVal(h[ghKey], t, lastZ); lastZ = zM;
+        const tC = safeVal(h[tempKey], t, lastT); lastT = tC;
+        const rhPct = Math.max(1, Math.min(100, safeVal(h[rhKey], t, lastRh))); lastRh = rhPct;
+
+        let tdC;
+        if (isSfc && h.dew_point_2m && h.dew_point_2m[t] !== null && h.dew_point_2m[t] !== undefined) {
+          tdC = h.dew_point_2m[t];
+        } else {
+          const gamma = (17.625 * tC) / (243.04 + tC) + Math.log(rhPct / 100);
+          tdC = (243.04 * gamma) / (17.625 - gamma);
+        }
+
+        const rad = d * deg2rad;
+        const pos = base + t;
+        u[pos] = -s * Math.sin(rad);
+        v[pos] = -s * Math.cos(rad);
+        gh[pos] = zM * 0.1; // meters -> dam
+        temp[pos] = tC;
+        td[pos] = tdC;
+        rh[pos] = rhPct;
+      }
+    }
+
+    const fname = `level-${level}.bin`;
+    const lvlBuf = packMtr2Binary(
+      { ...commonHeader, kind: 'level', level, ghLevel },
+      [
+        { key: 'u', scale: 100, offset: 0 },
+        { key: 'v', scale: 100, offset: 0 },
+        { key: 'gh', scale: 10, offset: 0 },
+        { key: 'temp', scale: 100, offset: 0 },
+        { key: 'td', scale: 100, offset: 0 },
+        { key: 'rh', scale: 100, offset: 0 }
+      ],
+      [u, v, gh, temp, td, rh]
+    );
+    await fs.writeFile(path.join(DATA_DIR, fname), lvlBuf);
+    levelFiles[level] = fname;
+    console.log(`  Packed ${fname} (${(lvlBuf.byteLength / 1024).toFixed(0)} KB)`);
+  }
+
+  const manifest = {
+    format: 'MTR2',
+    modelId: 'gfs',
+    modelName: 'NOAA GFS',
+    cycleTag,
+    generatedAt: Date.now(),
+    nLat: BASIN.nLat,
+    nLon: BASIN.nLon,
+    numT,
+    hasPwat,
+    surfaceFile: 'surface.bin',
+    levelFiles
+  };
+  await fs.writeFile(path.join(DATA_DIR, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  console.log(`GFS snapshot build complete for Run ${cycleTag}!`);
+}
+
+async function main() {
+  await copyStaticAppFiles();
+
+  const baseUrl = process.env.PAGES_BASE_URL || '';
+  const forceRebuild = process.env.FORCE_REBUILD === 'true';
+  const latestCycleTag = await resolveLatestCycleTag();
+  console.log(`Target GFS Cycle: ${latestCycleTag} (forceRebuild=${forceRebuild})`);
+
+  if (!forceRebuild) {
+    const reused = await tryReuseDeployedData(baseUrl, latestCycleTag, false);
+    if (reused) return;
+  }
+
+  try {
+    await buildFreshGfsSnapshots(latestCycleTag);
+  } catch (err) {
+    console.error(`Fresh GFS build failed: ${err.message}`);
+    const salvaged = await tryReuseDeployedData(baseUrl, latestCycleTag, true);
+    if (!salvaged) {
+      console.warn('Deploying static web UI without pre-built data/ (client fallback will handle initial load).');
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
