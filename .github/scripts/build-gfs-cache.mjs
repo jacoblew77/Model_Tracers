@@ -1,10 +1,13 @@
 /**
  * Scheduled GFS Moisture-Basin Static Binary Builder for GitHub Pages
- * Zero npm dependencies (Node 20/24+). Packs 5 pressure/surface levels + column PWAT/MSLP/Precip/CAPE
- * into compact little-endian Int16 MTR2 binaries inside ./_site/data/ without committing to Git.
+ * Zero npm dependencies (Node 20/24+). Uses native node:https (agent: false) to avoid
+ * Node 24 Undici parser assertions while preventing stale keep-alive socket drops.
  */
 import fs from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 const SITE_DIR = path.resolve('./_site');
 const DATA_DIR = path.join(SITE_DIR, 'data');
@@ -30,6 +33,76 @@ const GFS_ENDPOINT = 'https://api.open-meteo.com/v1/gfs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Native HTTPS/HTTP GET helper with fresh socket per request (agent: false),
+ * automatic redirect handling, and gzip/deflate decompression (bypasses Node 24 Undici bug).
+ */
+function httpGetRaw(urlStr, timeoutMs = 45000, redirectsLeft = 4) {
+  return new Promise((resolve, reject) => {
+    let urlObj;
+    try {
+      urlObj = new URL(urlStr);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const client = urlObj.protocol === 'http:' ? http : https;
+    const req = client.get(
+      urlObj,
+      {
+        agent: false,
+        headers: {
+          'User-Agent': 'Model-Tracers-GFS-Builder/1.0',
+          'Accept-Encoding': 'gzip, deflate',
+          'Connection': 'close'
+        }
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+          res.resume();
+          if (redirectsLeft <= 0) {
+            reject(new Error('Too many HTTP redirects'));
+            return;
+          }
+          const nextUrl = new URL(res.headers.location, urlObj).toString();
+          resolve(httpGetRaw(nextUrl, timeoutMs, redirectsLeft - 1));
+          return;
+        }
+
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('error', (err) => reject(err));
+        res.on('end', () => {
+          try {
+            let buffer = Buffer.concat(chunks);
+            const enc = (res.headers['content-encoding'] || '').toLowerCase();
+            if (enc === 'gzip' && buffer.length > 0) {
+              buffer = zlib.gunzipSync(buffer);
+            } else if (enc === 'deflate' && buffer.length > 0) {
+              buffer = zlib.inflateSync(buffer);
+            }
+            resolve({
+              ok: status >= 200 && status < 300,
+              status,
+              headers: res.headers,
+              buffer
+            });
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', (err) => reject(err));
+  });
+}
+
 function formatCycleTag(unixSec) {
   const d = new Date(unixSec * 1000);
   const yyyy = d.getUTCFullYear();
@@ -47,12 +120,9 @@ function fallbackCycleTag() {
 async function resolveLatestCycleTag() {
   for (const url of META_URLS) {
     try {
-      const res = await fetch(url, {
-        headers: { Connection: 'close' },
-        signal: AbortSignal.timeout(6000)
-      });
+      const res = await httpGetRaw(url, 6000);
       if (res.ok) {
-        const meta = await res.json();
+        const meta = JSON.parse(res.buffer.toString('utf8'));
         if (typeof meta.last_run_initialisation_time === 'number') {
           return formatCycleTag(meta.last_run_initialisation_time);
         }
@@ -74,12 +144,9 @@ async function tryReuseDeployedData(baseUrl, targetCycleTag, allowStaleFallback 
   if (!baseUrl) return false;
   const cleanBase = baseUrl.replace(/\/+$/, '');
   try {
-    const manRes = await fetch(`${cleanBase}/data/manifest.json?t=${Date.now()}`, {
-      headers: { Connection: 'close' },
-      signal: AbortSignal.timeout(8000)
-    });
+    const manRes = await httpGetRaw(`${cleanBase}/data/manifest.json?t=${Date.now()}`, 8000);
     if (!manRes.ok) return false;
-    const manifest = await manRes.json();
+    const manifest = JSON.parse(manRes.buffer.toString('utf8'));
 
     if (manifest.format !== 'MTR2' || manifest.nLat !== BASIN.nLat || manifest.nLon !== BASIN.nLon || !manifest.hasCape) {
       return false;
@@ -91,14 +158,9 @@ async function tryReuseDeployedData(baseUrl, targetCycleTag, allowStaleFallback 
 
     const filesToCopy = [manifest.surfaceFile, ...Object.values(manifest.levelFiles || {})];
     for (const fname of filesToCopy) {
-      const fRes = await fetch(`${cleanBase}/data/${fname}?t=${Date.now()}`, {
-        headers: { Connection: 'close' },
-        signal: AbortSignal.timeout(15000)
-      });
-      if (!fRes.ok) return false;
-      const buf = Buffer.from(await fRes.arrayBuffer());
-      if (buf.byteLength < 1024) return false;
-      await fs.writeFile(path.join(DATA_DIR, fname), buf);
+      const fRes = await httpGetRaw(`${cleanBase}/data/${fname}?t=${Date.now()}`, 20000);
+      if (!fRes.ok || fRes.buffer.byteLength < 1024) return false;
+      await fs.writeFile(path.join(DATA_DIR, fname), fRes.buffer);
     }
 
     await fs.writeFile(path.join(DATA_DIR, 'manifest.json'), JSON.stringify(manifest, null, 2));
@@ -113,12 +175,9 @@ async function tryReuseDeployedData(baseUrl, targetCycleTag, allowStaleFallback 
 async function fetchBatchWithCiRetry(url, batchIdx, totalBatches) {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const res = await fetch(url, {
-        headers: { Connection: 'close' },
-        signal: AbortSignal.timeout(45000)
-      });
+      const res = await httpGetRaw(url, 45000);
       if (res.status === 429) {
-        const retryHdr = parseFloat(res.headers.get('Retry-After'));
+        const retryHdr = parseFloat(res.headers['retry-after']);
         const waitMs = (!Number.isNaN(retryHdr) && retryHdr > 0)
           ? Math.min(120000, retryHdr * 1000 + 2000)
           : 65000;
@@ -127,14 +186,13 @@ async function fetchBatchWithCiRetry(url, batchIdx, totalBatches) {
         continue;
       }
       if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`HTTP ${res.status}: ${txt.slice(0, 140)}`);
+        const txt = res.buffer.toString('utf8').slice(0, 140);
+        throw new Error(`HTTP ${res.status}: ${txt}`);
       }
-      return await res.json();
+      return JSON.parse(res.buffer.toString('utf8'));
     } catch (err) {
       if (attempt === 4) throw err;
-      const causeMsg = err.cause && err.cause.message ? ` (${err.cause.message})` : '';
-      console.log(`Batch ${batchIdx + 1} error (${err.message}${causeMsg}), retry ${attempt + 1}/4...`);
+      console.log(`Batch ${batchIdx + 1} error (${err.message}), retry ${attempt + 1}/4...`);
       await sleep(5000 * (attempt + 1));
     }
   }
