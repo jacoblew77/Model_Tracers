@@ -25,19 +25,15 @@ html, body {
   display: block;
 }
 
-#mapCanvas:active {
-  cursor: grabbing;
-}
-
 .control-panel {
   position: fixed;
   top: 12px;
   left: 12px;
   z-index: 10;
-  width: 356px;
+  width: 348px;
   max-height: calc(100vh - 24px);
   overflow-y: auto;
-  background: rgba(11, 18, 33, 0.93);
+  background: rgba(11, 18, 33, 0.94);
   border: 1px solid #293b56;
   border-radius: 10px;
   padding: 13px;
@@ -56,8 +52,9 @@ html, body {
 }
 
 .mini-btn {
-  padding: 3px 7px;
-  font-size: 10.5px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
 }
 
 h1 {
@@ -70,8 +67,8 @@ h1 {
 .subtitle {
   font-size: 11px;
   color: #94a3b8;
-  margin: 4px 0 10px 0;
-  line-height: 1.35;
+  margin: 4px 0 11px 0;
+  line-height: 1.36;
 }
 
 .sec-title {
@@ -79,10 +76,21 @@ h1 {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.6px;
-  color: #64748b;
+  color: #7c93b4;
   margin: 11px 0 6px 0;
   border-top: 1px solid #1e293b;
   padding-top: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.sec-sub {
+  font-size: 9.5px;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+  color: #64748b;
 }
 
 .row {
@@ -106,7 +114,7 @@ select, button {
   padding: 5px 8px;
   font-size: 11.5px;
   cursor: pointer;
-  transition: all 0.12s;
+  transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
 }
 
 select {
@@ -123,18 +131,6 @@ button:disabled {
   cursor: not-allowed;
 }
 
-button.primary {
-  width: 100%;
-  background: #0284c7;
-  border-color: #0369a1;
-  font-weight: 600;
-  padding: 7.5px;
-}
-
-button.primary:hover:not(:disabled) {
-  background: #0369a1;
-}
-
 button.green-btn {
   background: #15803d;
   border-color: #16a34a;
@@ -147,17 +143,21 @@ button.green-btn:hover:not(:disabled) {
 }
 
 button.meteo-btn {
-  background: #1e3a5f;
-  border-color: #38bdf8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: #152236;
+  border-color: #334b6e;
   font-weight: 600;
-  color: #e0f2fe;
+  color: #cbd5e1;
 }
 
 button.meteo-btn.active {
   background: #0284c7;
   border-color: #7dd3fc;
   color: #ffffff;
-  box-shadow: 0 0 10px rgba(56, 189, 248, 0.35);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.32);
 }
 
 .chip-grid {
@@ -168,6 +168,10 @@ button.meteo-btn.active {
 
 .chip {
   flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   text-align: center;
   padding: 5px 7px;
   font-size: 11px;
@@ -182,7 +186,7 @@ button.meteo-btn.active {
   border-color: #38bdf8;
   color: #ffffff;
   font-weight: 600;
-  box-shadow: 0 0 8px rgba(56, 189, 248, 0.3);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.28);
 }
 
 .chip.layer-on {
@@ -197,7 +201,94 @@ button.meteo-btn.active {
   border-color: #fb923c;
   color: #ffedd5;
   font-weight: 700;
-  box-shadow: 0 0 9px rgba(251, 146, 60, 0.35);
+  box-shadow: 0 0 9px rgba(251, 146, 60, 0.32);
+}
+
+.parcel-hint {
+  font-size: 10.3px;
+  color: #94a3b8;
+  line-height: 1.35;
+  margin-top: 2px;
+}
+
+/* Experimental Features Grouped Box */
+.exp-box {
+  margin-top: 11px;
+  padding: 9px 10px 10px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px dashed #334b6e;
+}
+
+.exp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: #94a3b8;
+  margin-bottom: 7px;
+}
+
+.exp-pill {
+  font-size: 9px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  color: #7dd3fc;
+  letter-spacing: 0.5px;
+}
+
+/* Informational "i" Badges & Global Popover */
+.info-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(125, 211, 252, 0.55);
+  color: #bae6fd;
+  font-family: Georgia, "Times New Roman", serif;
+  font-style: italic;
+  font-weight: 700;
+  font-size: 9.5px;
+  line-height: 1;
+  flex-shrink: 0;
+  cursor: help;
+  transition: background 0.12s, transform 0.12s;
+}
+
+.info-icon:hover, .info-icon:focus {
+  background: #0284c7;
+  border-color: #ffffff;
+  color: #ffffff;
+  transform: scale(1.1);
+  outline: none;
+}
+
+.info-tooltip {
+  display: none;
+  position: fixed;
+  z-index: 9999;
+  max-width: 270px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(7, 13, 25, 0.97);
+  border: 1px solid #38bdf8;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.75);
+  color: #e2e8f0;
+  font-size: 11px;
+  line-height: 1.42;
+  pointer-events: none;
+}
+
+.info-tooltip.visible {
+  display: block;
 }
 
 .colorbar-wrap {
@@ -238,40 +329,16 @@ button.meteo-btn.active {
 }
 
 .status {
-  font-size: 11px;
+  font-size: 10.8px;
   padding: 6px 8px;
   border-radius: 6px;
   background: #131e30;
   border: 1px solid #293b56;
   margin-top: 9px;
   color: #cbd5e1;
-  line-height: 1.38;
+  line-height: 1.36;
   user-select: text;
 }
-
-.log-box {
-  display: none;
-  margin-top: 7px;
-  padding: 7px;
-  border-radius: 6px;
-  background: #030712;
-  border: 1px solid #293b56;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 10px;
-  line-height: 1.4;
-  color: #94a3b8;
-  max-height: 120px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-  user-select: text;
-}
-
-.log-box.open {
-  display: block;
-}
-
-.log-ok { color: #4ade80; }
-.log-err { color: #f87171; }
 
 .zoom-controls {
   position: fixed;
@@ -317,32 +384,23 @@ button.meteo-btn.active {
 
 .insp-muted { color: #94a3b8; }
 
-/* Docked Along-Parcel Meteogram Drawer */
+/* Movable & Resizable Along-Parcel Meteogram Window */
 .meteogram-panel {
   display: none;
+  flex-direction: column;
   position: fixed;
-  bottom: 116px;
-  left: 380px;
-  right: 16px;
-  max-width: 920px;
-  margin: 0 auto;
-  z-index: 11;
-  background: rgba(9, 15, 28, 0.95);
-  border: 1px solid #334b6e;
+  z-index: 14;
+  min-width: 440px;
+  min-height: 215px;
+  background: rgba(9, 15, 28, 0.96);
+  border: 1px solid #3b557d;
   border-radius: 10px;
-  padding: 9px 12px 10px 12px;
-  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.72);
+  padding: 8px 12px 11px 12px;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.78);
 }
 
 .meteogram-panel.open {
-  display: block;
-}
-
-@media (max-width: 1120px) {
-  .meteogram-panel {
-    left: 16px;
-    right: 16px;
-  }
+  display: flex;
 }
 
 .meteo-toolbar {
@@ -352,6 +410,18 @@ button.meteo-btn.active {
   align-items: center;
   gap: 6px;
   margin-bottom: 5px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #1e2f47;
+  cursor: move;
+  flex-shrink: 0;
+}
+
+.meteo-grip {
+  color: #64748b;
+  font-size: 14px;
+  line-height: 1;
+  margin-right: 2px;
+  cursor: move;
 }
 
 .meteo-left, .meteo-right {
@@ -373,6 +443,7 @@ button.meteo-btn.active {
   padding: 3px 6px;
   font-size: 11px;
   background: #132033;
+  cursor: pointer;
 }
 
 .meteo-lbl {
@@ -419,16 +490,82 @@ button.meteo-btn.active {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  flex-shrink: 0;
+}
+
+.meteo-canvas-wrap {
+  flex: 1 1 auto;
+  min-height: 130px;
+  width: 100%;
+  position: relative;
 }
 
 #meteoCanvas {
   width: 100%;
-  height: 215px;
+  height: 100%;
   display: block;
   border-radius: 6px;
   background: #060c18;
   border: 1px solid #1e293b;
   cursor: crosshair;
+}
+
+/* Meteogram Window Resize Handles */
+.meteo-resize-handle {
+  position: absolute;
+  z-index: 20;
+}
+
+.meteo-resize-handle.resize-e {
+  top: 10px;
+  right: -3px;
+  bottom: 14px;
+  width: 7px;
+  cursor: ew-resize;
+}
+
+.meteo-resize-handle.resize-w {
+  top: 10px;
+  left: -3px;
+  bottom: 14px;
+  width: 7px;
+  cursor: ew-resize;
+}
+
+.meteo-resize-handle.resize-s {
+  left: 14px;
+  right: 14px;
+  bottom: -3px;
+  height: 7px;
+  cursor: ns-resize;
+}
+
+.meteo-resize-handle.resize-sw {
+  left: -3px;
+  bottom: -3px;
+  width: 14px;
+  height: 14px;
+  cursor: nesw-resize;
+}
+
+.meteo-resize-handle.resize-se {
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  background: linear-gradient(
+    135deg,
+    transparent 45%,
+    #64748b 48%,
+    transparent 52%,
+    transparent 65%,
+    #94a3b8 68%,
+    transparent 72%,
+    transparent 82%,
+    #cbd5e1 85%
+  );
+  border-bottom-right-radius: 9px;
 }
 
 .timeline-panel {
