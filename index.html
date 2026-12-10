@@ -48,14 +48,15 @@
     </select>
   </div>
 
-  <button id="fetchBtn" class="primary">Refresh Moisture Basin Data</button>
+  <button id="fetchBtn" class="primary" title="Bypass local browser cache and pull latest GFS cycle">Force Refresh GFS Run</button>
 
   <div class="sec-title">Shaded Parameter (Click On / Off)</div>
   <div class="chip-grid" id="shadedChips">
     <button class="chip active" data-field="td">Dewpoint</button>
+    <button class="chip" data-field="pwat">PWAT</button>
     <button class="chip" data-field="temp">Temp</button>
     <button class="chip" data-field="rh">RH %</button>
-    <button class="chip" data-field="wspd">Wind Spd</button>
+    <button class="chip" data-field="wspd">Wind</button>
     <button class="chip" data-field="prcp">Precip</button>
   </div>
 
@@ -88,9 +89,10 @@
       <button id="playBtn" disabled style="width:66px;">▶ Play</button>
       <button id="nowBtn" disabled title="Jump slider to Present (Now)">Now</button>
       <button id="seedTimeBtn" disabled title="Jump slider to current Parcel Seed Time">Go to Seed t₀</button>
-      <span id="timeReadout" class="time-readout">Loading basin...</span>
+      <span id="timeReadout" class="time-readout">Checking GFS cache...</span>
     </div>
     <div class="badges">
+      <span id="runBadge" class="badge" title="Active GFS cycle tag">Run: --</span>
       <span id="nowBadge" class="badge">From Now: +0h</span>
       <span id="seedBadge" class="badge badge-seed">Parcel Δt: +0h</span>
     </div>
