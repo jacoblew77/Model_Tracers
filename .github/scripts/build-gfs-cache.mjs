@@ -1,6 +1,6 @@
 /**
  * Scheduled GFS Moisture-Basin Static Binary Builder for GitHub Pages
- * Zero npm dependencies (Node 20/24+). Packs 5 pressure/surface levels + column PWAT/MSLP/Precip
+ * Zero npm dependencies (Node 20/24+). Packs 5 pressure/surface levels + column PWAT/MSLP/Precip/CAPE
  * into compact little-endian Int16 MTR2 binaries inside ./_site/data/ without committing to Git.
  */
 import fs from 'node:fs/promises';
@@ -81,7 +81,7 @@ async function tryReuseDeployedData(baseUrl, targetCycleTag, allowStaleFallback 
     if (!manRes.ok) return false;
     const manifest = await manRes.json();
 
-    if (manifest.format !== 'MTR2' || manifest.nLat !== BASIN.nLat || manifest.nLon !== BASIN.nLon) {
+    if (manifest.format !== 'MTR2' || manifest.nLat !== BASIN.nLat || manifest.nLon !== BASIN.nLon || !manifest.hasCape) {
       return false;
     }
     if (!allowStaleFallback && manifest.cycleTag !== targetCycleTag) {
@@ -197,7 +197,7 @@ async function buildFreshGfsSnapshots(cycleTag) {
   }
 
   const varList = [
-    'pressure_msl', 'precipitation', 'total_column_integrated_water_vapour',
+    'pressure_msl', 'precipitation', 'total_column_integrated_water_vapour', 'cape',
     'wind_speed_10m', 'wind_direction_10m', 'temperature_2m', 'relative_humidity_2m', 'dew_point_2m',
     'wind_speed_850hPa', 'wind_direction_850hPa', 'geopotential_height_850hPa', 'temperature_850hPa', 'relative_humidity_850hPa',
     'wind_speed_700hPa', 'wind_direction_700hPa', 'geopotential_height_700hPa', 'temperature_700hPa', 'relative_humidity_700hPa',
@@ -241,18 +241,22 @@ async function buildFreshGfsSnapshots(cycleTag) {
   const mslp = new Float32Array(totalLen);
   const prcp = new Float32Array(totalLen);
   const pwat = new Float32Array(totalLen);
+  const cape = new Float32Array(totalLen);
   const hasPwat = Boolean(flatResults[0].hourly.total_column_integrated_water_vapour);
+  const hasCape = Boolean(flatResults[0].hourly.cape);
 
   for (let idx = 0; idx < numPts; idx++) {
     const h = flatResults[idx].hourly;
     const base = idx * numT;
-    let lastP = 1013.2, lastPw = 20;
+    let lastP = 1013.2, lastPw = 20, lastCape = 0;
     for (let t = 0; t < numT; t++) {
       lastP = safeVal(h.pressure_msl, t, lastP);
       lastPw = hasPwat ? Math.max(0, safeVal(h.total_column_integrated_water_vapour, t, lastPw)) : 0;
+      lastCape = hasCape ? Math.max(0, safeVal(h.cape, t, lastCape)) : 0;
       mslp[base + t] = lastP;
       prcp[base + t] = Math.max(0, safeVal(h.precipitation, t, 0));
       pwat[base + t] = lastPw;
+      cape[base + t] = lastCape;
     }
   }
 
@@ -272,6 +276,7 @@ async function buildFreshGfsSnapshots(cycleTag) {
     nLat: BASIN.nLat,
     nLon: BASIN.nLon,
     hasPwat,
+    hasCape,
     times
   };
 
@@ -280,9 +285,10 @@ async function buildFreshGfsSnapshots(cycleTag) {
     [
       { key: 'mslp', scale: 100, offset: 1000 },
       { key: 'prcp', scale: 100, offset: 0 },
-      { key: 'pwat', scale: 100, offset: 0 }
+      { key: 'pwat', scale: 100, offset: 0 },
+      { key: 'cape', scale: 2, offset: 0 }
     ],
-    [mslp, prcp, pwat]
+    [mslp, prcp, pwat, cape]
   );
   await fs.writeFile(path.join(DATA_DIR, 'surface.bin'), surfaceBuf);
 
@@ -362,6 +368,7 @@ async function buildFreshGfsSnapshots(cycleTag) {
     nLon: BASIN.nLon,
     numT,
     hasPwat,
+    hasCape,
     surfaceFile: 'surface.bin',
     levelFiles
   };
