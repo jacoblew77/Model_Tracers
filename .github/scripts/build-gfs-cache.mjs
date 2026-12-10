@@ -1,6 +1,6 @@
 /**
  * Scheduled GFS Moisture-Basin Static Binary Builder for GitHub Pages
- * Zero npm dependencies (Node 20+). Packs 5 pressure/surface levels + column PWAT/MSLP/Precip
+ * Zero npm dependencies (Node 20/24+). Packs 5 pressure/surface levels + column PWAT/MSLP/Precip
  * into compact little-endian Int16 MTR2 binaries inside ./_site/data/ without committing to Git.
  */
 import fs from 'node:fs/promises';
@@ -47,7 +47,10 @@ function fallbackCycleTag() {
 async function resolveLatestCycleTag() {
   for (const url of META_URLS) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      const res = await fetch(url, {
+        headers: { Connection: 'close' },
+        signal: AbortSignal.timeout(6000)
+      });
       if (res.ok) {
         const meta = await res.json();
         if (typeof meta.last_run_initialisation_time === 'number') {
@@ -64,7 +67,6 @@ async function copyStaticAppFiles() {
   for (const file of STATIC_WEB_FILES) {
     await fs.copyFile(path.resolve(file), path.join(SITE_DIR, file));
   }
-  // Prevent Jekyll processing on GitHub Pages
   await fs.writeFile(path.join(SITE_DIR, '.nojekyll'), '');
 }
 
@@ -73,6 +75,7 @@ async function tryReuseDeployedData(baseUrl, targetCycleTag, allowStaleFallback 
   const cleanBase = baseUrl.replace(/\/+$/, '');
   try {
     const manRes = await fetch(`${cleanBase}/data/manifest.json?t=${Date.now()}`, {
+      headers: { Connection: 'close' },
       signal: AbortSignal.timeout(8000)
     });
     if (!manRes.ok) return false;
@@ -89,6 +92,7 @@ async function tryReuseDeployedData(baseUrl, targetCycleTag, allowStaleFallback 
     const filesToCopy = [manifest.surfaceFile, ...Object.values(manifest.levelFiles || {})];
     for (const fname of filesToCopy) {
       const fRes = await fetch(`${cleanBase}/data/${fname}?t=${Date.now()}`, {
+        headers: { Connection: 'close' },
         signal: AbortSignal.timeout(15000)
       });
       if (!fRes.ok) return false;
@@ -109,7 +113,10 @@ async function tryReuseDeployedData(baseUrl, targetCycleTag, allowStaleFallback 
 async function fetchBatchWithCiRetry(url, batchIdx, totalBatches) {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(35000) });
+      const res = await fetch(url, {
+        headers: { Connection: 'close' },
+        signal: AbortSignal.timeout(45000)
+      });
       if (res.status === 429) {
         const retryHdr = parseFloat(res.headers.get('Retry-After'));
         const waitMs = (!Number.isNaN(retryHdr) && retryHdr > 0)
@@ -126,7 +133,8 @@ async function fetchBatchWithCiRetry(url, batchIdx, totalBatches) {
       return await res.json();
     } catch (err) {
       if (attempt === 4) throw err;
-      console.log(`Batch ${batchIdx + 1} error (${err.message}), retry ${attempt + 1}/4...`);
+      const causeMsg = err.cause && err.cause.message ? ` (${err.cause.message})` : '';
+      console.log(`Batch ${batchIdx + 1} error (${err.message}${causeMsg}), retry ${attempt + 1}/4...`);
       await sleep(5000 * (attempt + 1));
     }
   }
@@ -140,12 +148,6 @@ function safeVal(arr, t, fallback) {
   return fallback;
 }
 
-/**
- * Self-describing MTR2 Little-Endian Int16 binary container:
- * [0..3]  ASCII "MTR2"
- * [4..7]  uint32 LE header JSON byte length
- * [8..]   UTF-8 header JSON + 4-byte alignment padding + contiguous Int16LE field blocks
- */
 function packMtr2Binary(headerMeta, fieldDefs, floatArrays) {
   const hdrObj = {
     ...headerMeta,
@@ -159,7 +161,6 @@ function packMtr2Binary(headerMeta, fieldDefs, floatArrays) {
 
   const buf = new ArrayBuffer(totalBytes);
   const dv = new DataView(buf);
-  // "MTR2"
   dv.setUint8(0, 0x4d);
   dv.setUint8(1, 0x54);
   dv.setUint8(2, 0x52);
@@ -195,7 +196,6 @@ async function buildFreshGfsSnapshots(cycleTag) {
     }
   }
 
-  // Request all 5 levels + surface/column fields in one unified variable list (28 vars)
   const varList = [
     'pressure_msl', 'precipitation', 'total_column_integrated_water_vapour',
     'wind_speed_10m', 'wind_direction_10m', 'temperature_2m', 'relative_humidity_2m', 'dew_point_2m',
@@ -205,7 +205,6 @@ async function buildFreshGfsSnapshots(cycleTag) {
     'wind_speed_250hPa', 'wind_direction_250hPa', 'geopotential_height_250hPa', 'temperature_250hPa', 'relative_humidity_250hPa'
   ];
 
-  // 13 batches of 47 coordinates paced 15s apart (~526 weighted calls/min < 600/min limit)
   const BATCH_SIZE = 47;
   const STAGGER_MS = 15000;
   const urls = [];
@@ -239,7 +238,6 @@ async function buildFreshGfsSnapshots(cycleTag) {
   const totalLen = numPts * numT;
   const deg2rad = Math.PI / 180;
 
-  // 1. Pack Surface / Column Invariants (surface.bin)
   const mslp = new Float32Array(totalLen);
   const prcp = new Float32Array(totalLen);
   const pwat = new Float32Array(totalLen);
@@ -288,7 +286,6 @@ async function buildFreshGfsSnapshots(cycleTag) {
   );
   await fs.writeFile(path.join(DATA_DIR, 'surface.bin'), surfaceBuf);
 
-  // 2. Pack Each Analysis Level (level-{lvl}.bin)
   const levelFiles = {};
   for (const level of LEVELS) {
     const isSfc = level === '10m';
@@ -330,7 +327,7 @@ async function buildFreshGfsSnapshots(cycleTag) {
         const pos = base + t;
         u[pos] = -s * Math.sin(rad);
         v[pos] = -s * Math.cos(rad);
-        gh[pos] = zM * 0.1; // meters -> dam
+        gh[pos] = zM * 0.1;
         temp[pos] = tC;
         td[pos] = tdC;
         rh[pos] = rhPct;
