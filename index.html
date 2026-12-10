@@ -16,7 +16,7 @@
 </div>
 
 <div id="inspectorBox" class="inspector-box">
-  <div id="inspCoords" class="insp-coords">Lat: 38.00°, Lon: -102.00°</div>
+  <div id="inspCoords" class="insp-coords">Lat: 36.50°, Lon: -100.00°</div>
   <div id="inspData" class="insp-muted">Move cursor inside model domain</div>
 </div>
 
@@ -49,15 +49,16 @@
   </div>
 
   <div class="row">
-    <label for="domainSize">Domain Span</label>
+    <label for="domainSize">Fetch Scope</label>
     <select id="domainSize">
-      <option value="16">16° × 16° (2.0° grid - Regional)</option>
-      <option value="28" selected>28° × 28° (3.5° grid - Synoptic)</option>
-      <option value="44">44° × 44° (5.5° grid - Continental)</option>
+      <option value="20">20° × 26° Centered (~1.0° High-Res)</option>
+      <option value="32" selected>32° × 42° Centered (~1.6° Synoptic)</option>
+      <option value="48">48° × 64° Centered (~2.4° Continental)</option>
+      <option value="basin">Moisture Basin (10°S–65°N, 165°W–45°W)</option>
     </select>
   </div>
 
-  <button id="fetchBtn" class="primary">Fetch Model Domain Here</button>
+  <button id="fetchBtn" class="primary">Fetch Custom Domain Here</button>
 
   <div class="sec-title">Shaded Parameter (Click On / Off)</div>
   <div class="chip-grid" id="shadedChips">
@@ -82,10 +83,9 @@
     <button id="btnPaths" class="chip layer-on">Traj Paths</button>
   </div>
 
-  <div class="sec-title">Green Parcel Square (Time Anchor)</div>
+  <div class="sec-title">Parcel Cluster (Time Anchor)</div>
   <div class="row" style="margin-bottom:6px;">
-    <button id="reSquareBtn" class="green-btn" style="flex:1.4;" disabled title="Reset deformed green polygon into a fresh 3x3 square at its current position & current slider time">⬛ Re-Square Here (at t)</button>
-    <button id="centerSquareBtn" style="flex:1;" disabled title="Place fresh 3x3 square at map center anchored at current slider time">⊕ Map Center (at t)</button>
+    <button id="centerParcelBtn" class="green-btn" style="width:100%; padding:7px;" disabled title="Place a fresh circular parcel cluster at the current map center anchored at slider timestamp t">⊕ Map Center (at t)</button>
   </div>
 
   <div id="statusBox" class="status">Initializing Model Tracers...</div>
@@ -96,10 +96,9 @@
   <div class="time-header">
     <div class="time-btns">
       <button id="playBtn" disabled style="width:66px;">▶ Play</button>
-      <button id="reSquareTimelineBtn" class="green-btn" disabled title="Snap a fresh 3x3 green square around the parcels at this timestamp">⬛ Re-Square at t</button>
       <button id="nowBtn" disabled title="Jump slider to Present (Now)">Now</button>
-      <button id="seedTimeBtn" disabled title="Jump slider to current Green Square Seed Time">Go to Seed t₀</button>
-      <span id="timeReadout" class="time-readout">Loading model...</span>
+      <button id="seedTimeBtn" disabled title="Jump slider to current Parcel Seed Time">Go to Seed t₀</button>
+      <span id="timeReadout" class="time-readout">Loading basin...</span>
     </div>
     <div class="badges">
       <span id="nowBadge" class="badge">From Now: +0h</span>
@@ -117,7 +116,7 @@
     <span><i class="dot" style="background:#38bdf8; border:1px solid #fff;"></i>Seed Handle (at Seed t₀)</span>
     <span><i class="dot" style="background:#a855f7;"></i>Backward (&lt; t₀)</span>
     <span><i class="dot" style="background:#fb923c;"></i>Forward (&gt; t₀)</span>
-    <span><i class="dot" style="background:#22c55e;"></i>Active Green Square (t)</span>
+    <span><i class="dot" style="background:#22c55e;"></i>Active Parcel Ring (t)</span>
     <span style="color:#cbd5e1;">— Solid Contours: Geopotential Height (dam)</span>
   </div>
 </div>
