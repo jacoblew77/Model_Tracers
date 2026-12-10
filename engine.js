@@ -1,6 +1,6 @@
 /**
- * Model Tracers — Data Fetching, Basemap Caching, RK2 Trajectory Physics & Contour Engine
- * Designed for extensible multi-model support, 3D vertical motion (omega), and parcel meteograms.
+ * Model Tracers — Rectangular Basin Fetcher, 429 Concurrency Queue,
+ * Separable Bicubic Interpolation, RK2 Trajectory Physics & Contour Engine
  */
 (function (global) {
   'use strict';
@@ -9,6 +9,17 @@
   var SUBSTEPS = 4;      // 15-minute Petterssen RK2 sub-steps per hour
   var BASEMAP_CACHE_NAME = 'model-tracers-ne50m-v1';
   var BASEMAP_CACHE_KEY = 'https://model-tracers.local/ne50m-v1.json';
+
+  // Default Pan-American / Tropics-to-Midlatitudes Moisture-Source Basin
+  var MOISTURE_BASIN_PRESET = {
+    minLat: -10,
+    maxLat: 65,
+    minLon: -165,
+    maxLon: -45,
+    nLat: 21, // 3.75° lat spacing
+    nLon: 29, // ~4.29° lon spacing (609 nodes total)
+    label: 'Pan-American Moisture Basin'
+  };
 
   // Extensible Model Registry (ready for HRRR, NAM, ECMWF IFS, ICON, etc.)
   var MODEL_REGISTRY = {
@@ -29,13 +40,18 @@
     var attempt = 0;
     while (attempt <= maxRetries) {
       var ctrl = new AbortController();
-      var timer = setTimeout(function () { ctrl.abort(); }, 18000);
+      var timer = setTimeout(function () { ctrl.abort(); }, 22000);
       try {
         var res = await fetch(url, { signal: ctrl.signal });
         clearTimeout(timer);
         if (res.status === 429 && attempt < maxRetries) {
-          var waitMs = 1400 * (attempt + 1);
-          if (onLog) onLog('Rate-limited (HTTP 429), retrying in ' + (waitMs / 1000).toFixed(1) + 's...');
+          var retryHeader = parseFloat(res.headers.get('Retry-After'));
+          var baseWait = !isNaN(retryHeader) && retryHeader > 0
+            ? retryHeader * 1000
+            : (1500 * Math.pow(1.8, attempt));
+          var jitter = Math.round(Math.random() * 450);
+          var waitMs = Math.round(baseWait + jitter);
+          if (onLog) onLog('HTTP 429 rate limit — backing off ' + (waitMs / 1000).toFixed(1) + 's (retry ' + (attempt + 1) + '/' + maxRetries + ')...');
           await sleep(waitMs);
           attempt++;
           continue;
@@ -48,10 +64,37 @@
       } catch (err) {
         clearTimeout(timer);
         if (attempt >= maxRetries) throw err;
-        await sleep(1000 * (attempt + 1));
+        await sleep(1100 * (attempt + 1));
         attempt++;
       }
     }
+  }
+
+  // Controlled concurrency queue so 600+ point multi-batch fetches avoid burst 429s
+  async function fetchBatchesControlled(urls, concurrency, staggerMs, onProgress, onLog) {
+    var results = new Array(urls.length);
+    var nextIdx = 0;
+    var completed = 0;
+
+    async function worker(workerId) {
+      if (workerId > 0) await sleep(workerId * staggerMs);
+      while (true) {
+        var idx = nextIdx++;
+        if (idx >= urls.length) break;
+        results[idx] = await fetchJsonWithRetry(urls[idx], 4, onLog);
+        completed++;
+        if (onProgress) onProgress(completed, urls.length);
+        if (nextIdx < urls.length) await sleep(staggerMs);
+      }
+    }
+
+    var numWorkers = Math.min(concurrency, urls.length);
+    var workers = [];
+    for (var w = 0; w < numWorkers; w++) {
+      workers.push(worker(w));
+    }
+    await Promise.all(workers);
+    return results;
   }
 
   // --- 1. 1:50m NATURAL EARTH VECTOR BASEMAP LOADER & BROWSER CACHE ---
@@ -118,7 +161,6 @@
   }
 
   async function loadNaturalEarthBasemap(onLog) {
-    // Check browser CacheStorage first so reloads are instant (~10ms)
     if (global.caches) {
       try {
         var cache = await caches.open(BASEMAP_CACHE_NAME);
@@ -142,7 +184,7 @@
     ];
 
     var rawGeoJsons = await Promise.all(files.map(function (fname) {
-      return fetchJsonWithRetry(base + fname, 1, onLog).catch(function () { return null; });
+      return fetchJsonWithRetry(base + fname, 2, onLog).catch(function () { return null; });
     }));
 
     var compiled = {
@@ -168,7 +210,7 @@
     return compiled;
   }
 
-  // --- 2. MULTI-COORDINATE MODEL DOMAIN FETCHER ---
+  // --- 2. RECTANGULAR MULTI-COORDINATE MODEL DOMAIN FETCHER ---
   function safeVal(arr, t, fallback) {
     if (!arr) return fallback;
     if (arr[t] !== null && arr[t] !== undefined) return arr[t];
@@ -176,27 +218,41 @@
     return fallback;
   }
 
-  async function fetchModelDomain(opts, onLog) {
+  async function fetchModelDomain(opts, onLog, onProgress) {
     var modelCfg = MODEL_REGISTRY[opts.modelId] || MODEL_REGISTRY.gfs;
-    var gridN = opts.gridN || 9;
     var level = opts.level || '700hPa';
     var isSurface = (level === '10m');
-    var halfSpan = (opts.span || 28) / 2;
 
-    var minLat = Math.max(-80, Math.round((opts.centerLat - halfSpan) * 100) / 100);
-    var maxLat = Math.min(80, Math.round((opts.centerLat + halfSpan) * 100) / 100);
-    var minLon = Math.round((opts.centerLon - halfSpan) * 100) / 100;
-    var maxLon = Math.round((opts.centerLon + halfSpan) * 100) / 100;
+    var minLat, maxLat, minLon, maxLon, nLat, nLon, domainLabel;
+    if (opts.useBasinPreset) {
+      minLat = MOISTURE_BASIN_PRESET.minLat;
+      maxLat = MOISTURE_BASIN_PRESET.maxLat;
+      minLon = MOISTURE_BASIN_PRESET.minLon;
+      maxLon = MOISTURE_BASIN_PRESET.maxLon;
+      nLat = MOISTURE_BASIN_PRESET.nLat;
+      nLon = MOISTURE_BASIN_PRESET.nLon;
+      domainLabel = MOISTURE_BASIN_PRESET.label;
+    } else {
+      var spanLat = opts.spanLat || 32;
+      var spanLon = opts.spanLon || Math.round(spanLat * 1.32);
+      nLat = opts.nLat || 19;
+      nLon = opts.nLon || 25;
+      minLat = Math.max(-80, Math.round((opts.centerLat - spanLat / 2) * 100) / 100);
+      maxLat = Math.min(80, Math.round((opts.centerLat + spanLat / 2) * 100) / 100);
+      minLon = Math.max(-179.5, Math.round((opts.centerLon - spanLon / 2) * 100) / 100);
+      maxLon = Math.min(179.5, Math.round((opts.centerLon + spanLon / 2) * 100) / 100);
+      domainLabel = Math.round(maxLat - minLat) + '°×' + Math.round(maxLon - minLon) + '° Custom Domain';
+    }
 
-    var dLat = (maxLat - minLat) / (gridN - 1);
-    var dLon = (maxLon - minLon) / (gridN - 1);
+    var dLat = (maxLat - minLat) / (nLat - 1);
+    var dLon = (maxLon - minLon) / (nLon - 1);
 
     var lats = [], lons = [], reqLats = [], reqLons = [];
-    for (var i = 0; i < gridN; i++) lats.push(Math.round((minLat + i * dLat) * 100) / 100);
-    for (var j = 0; j < gridN; j++) lons.push(Math.round((minLon + j * dLon) * 100) / 100);
+    for (var i = 0; i < nLat; i++) lats.push(Math.round((minLat + i * dLat) * 100) / 100);
+    for (var j = 0; j < nLon; j++) lons.push(Math.round((minLon + j * dLon) * 100) / 100);
 
-    for (var r = 0; r < gridN; r++) {
-      for (var c = 0; c < gridN; c++) {
+    for (var r = 0; r < nLat; r++) {
+      for (var c = 0; c < nLon; c++) {
         reqLats.push(lats[r].toFixed(2));
         reqLons.push(lons[c].toFixed(2));
       }
@@ -212,8 +268,8 @@
     var varList = [spdVar, dirVar, ghVar, 'pressure_msl', tempVar, rhVar, 'precipitation'];
     if (isSurface) varList.push('dew_point_2m');
 
-    // Split 81 nodes into 3 clean batches of 27 coordinates
-    var batchSize = 27;
+    // Batch into 51-coordinate requests (~12 batches for 609 basin nodes)
+    var batchSize = 51;
     var urls = [];
     for (var k = 0; k < reqLats.length; k += batchSize) {
       var bLat = reqLats.slice(k, k + batchSize).join(',');
@@ -228,10 +284,12 @@
       );
     }
 
-    if (onLog) onLog('Fetching ' + modelCfg.name + ' ' + level + ' (' + reqLats.length + ' nodes in ' + urls.length + ' batches)...');
-    var batchResults = await Promise.all(urls.map(function (u) {
-      return fetchJsonWithRetry(u, 2, onLog);
-    }));
+    if (onLog) {
+      onLog('Fetching ' + modelCfg.name + ' ' + level + ' — ' + domainLabel +
+        ' (' + nLat + '×' + nLon + ' = ' + reqLats.length + ' pts in ' + urls.length + ' batches)...');
+    }
+
+    var batchResults = await fetchBatchesControlled(urls, 3, 130, onProgress, onLog);
 
     var flatResults = [];
     batchResults.forEach(function (res) {
@@ -239,8 +297,8 @@
       else if (res) flatResults.push(res);
     });
 
-    if (!flatResults.length || !flatResults[0].hourly) {
-      throw new Error('Unexpected Open-Meteo payload format.');
+    if (flatResults.length !== nLat * nLon || !flatResults[0].hourly) {
+      throw new Error('Expected ' + (nLat * nLon) + ' nodes, received ' + flatResults.length + '.');
     }
 
     var times = flatResults[0].hourly.time;
@@ -248,10 +306,9 @@
     var numPts = flatResults.length;
     var totalLen = numPts * numT;
 
-    // Native Float32Array storage in physical units (ready for meteograms & 3D omega)
     var u = new Float32Array(totalLen);    // m/s
     var v = new Float32Array(totalLen);    // m/s
-    var gh = new Float32Array(totalLen);   // dam (decameters = m / 10)
+    var gh = new Float32Array(totalLen);   // dam (decameters)
     var mslp = new Float32Array(totalLen); // hPa
     var temp = new Float32Array(totalLen); // °C
     var td = new Float32Array(totalLen);   // °C
@@ -275,13 +332,12 @@
         var pVal = safeVal(mslps, t, lastP); lastP = pVal;
         var tVal = safeVal(temps, t, lastT); lastT = tVal;
         var rhVal = Math.max(1, Math.min(100, safeVal(rhs, t, lastRh))); lastRh = rhVal;
-        var prVal = safeVal(prcps, t, 0);
+        var prVal = Math.max(0, safeVal(prcps, t, 0));
 
         var tdVal;
         if (isSurface && tds && tds[t] !== null && tds[t] !== undefined) {
           tdVal = tds[t];
         } else {
-          // Magnus-Tetens dewpoint from T (°C) and RH (%)
           var gamma = (17.625 * tVal) / (243.04 + tVal) + Math.log(rhVal / 100);
           tdVal = (243.04 * gamma) / (17.625 - gamma);
         }
@@ -290,7 +346,7 @@
         var pos = baseIdx + t;
         u[pos] = -s * Math.sin(rad);
         v[pos] = -s * Math.cos(rad);
-        gh[pos] = zMeters * 0.1; // convert meters -> decameters (dam)
+        gh[pos] = zMeters * 0.1;
         mslp[pos] = pVal;
         temp[pos] = tVal;
         td[pos] = tdVal;
@@ -310,36 +366,157 @@
     return {
       modelId: modelCfg.id,
       modelName: modelCfg.name,
+      domainLabel: domainLabel,
+      useBasinPreset: !!opts.useBasinPreset,
       minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon,
-      dLat: dLat, dLon: dLon, gridN: gridN, level: level, ghLevel: ghLevel,
+      dLat: dLat, dLon: dLon, nLat: nLat, nLon: nLon,
+      level: level, ghLevel: ghLevel,
       times: times, nowIdx: nowIdx,
       u: u, v: v, gh: gh, mslp: mslp, temp: temp, td: td, rh: rh, prcp: prcp
     };
   }
 
-  // --- 3. SPATIAL-TEMPORAL INTERPOLATION & PETTERSSEN (RK2) INTEGRATOR ---
+  // --- 3. INTERPOLATION (BILINEAR FOR TRAJECTORIES, BICUBIC FOR SHADING/INSPECTOR) ---
+  function catmullRom(p0, p1, p2, p3, t) {
+    var t2 = t * t, t3 = t2 * t;
+    return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+  }
+
   function bilerpField(wf, arr, lat, lon, tFloat) {
     if (!wf || lat < wf.minLat || lat > wf.maxLat || lon < wf.minLon || lon > wf.maxLon) return null;
-    var N = wf.gridN, numT = wf.times.length;
+    var nLat = wf.nLat, nLon = wf.nLon, numT = wf.times.length;
     var fi = (lat - wf.minLat) / wf.dLat;
     var fj = (lon - wf.minLon) / wf.dLon;
-    var i0 = Math.min(N - 2, Math.max(0, Math.floor(fi)));
-    var j0 = Math.min(N - 2, Math.max(0, Math.floor(fj)));
+    var i0 = Math.min(nLat - 2, Math.max(0, Math.floor(fi)));
+    var j0 = Math.min(nLon - 2, Math.max(0, Math.floor(fj)));
     var wi = fi - i0, wj = fj - j0;
 
     var t0 = Math.min(numT - 2, Math.max(0, Math.floor(tFloat)));
     var wt = tFloat - t0;
 
     function slice(t) {
-      var c00 = arr[(i0 * N + j0) * numT + t];
-      var c01 = arr[(i0 * N + j0 + 1) * numT + t];
-      var c10 = arr[((i0 + 1) * N + j0) * numT + t];
-      var c11 = arr[((i0 + 1) * N + j0 + 1) * numT + t];
+      var c00 = arr[(i0 * nLon + j0) * numT + t];
+      var c01 = arr[(i0 * nLon + j0 + 1) * numT + t];
+      var c10 = arr[((i0 + 1) * nLon + j0) * numT + t];
+      var c11 = arr[((i0 + 1) * nLon + j0 + 1) * numT + t];
       return (1 - wi) * ((1 - wj) * c00 + wj * c01) + wi * ((1 - wj) * c10 + wj * c11);
     }
     return wt === 0 ? slice(t0) : ((1 - wt) * slice(t0) + wt * slice(t0 + 1));
   }
 
+  function bicubicField(wf, arr, lat, lon, tIdx, clampMin, clampMax) {
+    if (!wf || lat < wf.minLat || lat > wf.maxLat || lon < wf.minLon || lon > wf.maxLon) return null;
+    var nLat = wf.nLat, nLon = wf.nLon, numT = wf.times.length;
+    var fy = (lat - wf.minLat) / wf.dLat;
+    var fx = (lon - wf.minLon) / wf.dLon;
+
+    var i1 = Math.min(nLat - 2, Math.max(0, Math.floor(fy)));
+    var j1 = Math.min(nLon - 2, Math.max(0, Math.floor(fx)));
+    var ty = fy - i1, tx = fx - j1;
+
+    var i0 = Math.max(0, i1 - 1), i2 = Math.min(nLat - 1, i1 + 1), i3 = Math.min(nLat - 1, i1 + 2);
+    var j0 = Math.max(0, j1 - 1), j2 = Math.min(nLon - 1, j1 + 1), j3 = Math.min(nLon - 1, j1 + 2);
+
+    function rowEval(r) {
+      var b = r * nLon;
+      return catmullRom(
+        arr[(b + j0) * numT + tIdx],
+        arr[(b + j1) * numT + tIdx],
+        arr[(b + j2) * numT + tIdx],
+        arr[(b + j3) * numT + tIdx],
+        tx
+      );
+    }
+
+    var val = catmullRom(rowEval(i0), rowEval(i1), rowEval(i2), rowEval(i3), ty);
+    if (clampMin !== undefined && clampMin !== null && val < clampMin) val = clampMin;
+    if (clampMax !== undefined && clampMax !== null && val > clampMax) val = clampMax;
+    return val;
+  }
+
+  // Reusable scratch buffers for 2-pass separable Catmull-Rom raster upsampling
+  var scratchHoriz = new Float32Array(0);
+  var scratchJ0 = new Int32Array(0), scratchJ1 = new Int32Array(0), scratchJ2 = new Int32Array(0), scratchJ3 = new Int32Array(0);
+  var scratchWx0 = new Float32Array(0), scratchWx1 = new Float32Array(0), scratchWx2 = new Float32Array(0), scratchWx3 = new Float32Array(0);
+
+  function sampleRasterBicubic(wf, fieldArr, tIdx, visBounds, outW, outH, clampMin, clampMax, outBuf) {
+    var nLat = wf.nLat, nLon = wf.nLon, numT = wf.times.length;
+
+    if (scratchHoriz.length < nLat * outW) scratchHoriz = new Float32Array(nLat * outW);
+    if (scratchJ0.length < outW) {
+      scratchJ0 = new Int32Array(outW); scratchJ1 = new Int32Array(outW);
+      scratchJ2 = new Int32Array(outW); scratchJ3 = new Int32Array(outW);
+      scratchWx0 = new Float32Array(outW); scratchWx1 = new Float32Array(outW);
+      scratchWx2 = new Float32Array(outW); scratchWx3 = new Float32Array(outW);
+    }
+
+    var lonSpan = visBounds.maxLon - visBounds.minLon;
+    for (var px = 0; px < outW; px++) {
+      var lon = visBounds.minLon + (px / (outW - 1)) * lonSpan;
+      var fx = Math.max(0, Math.min(nLon - 1, (lon - wf.minLon) / wf.dLon));
+      var j1 = Math.min(nLon - 2, Math.max(0, Math.floor(fx)));
+      var tx = fx - j1;
+      var tx2 = tx * tx, tx3 = tx2 * tx;
+
+      scratchJ0[px] = Math.max(0, j1 - 1);
+      scratchJ1[px] = j1;
+      scratchJ2[px] = Math.min(nLon - 1, j1 + 1);
+      scratchJ3[px] = Math.min(nLon - 1, j1 + 2);
+
+      scratchWx0[px] = 0.5 * (-tx + 2 * tx2 - tx3);
+      scratchWx1[px] = 0.5 * (2 - 5 * tx2 + 3 * tx3);
+      scratchWx2[px] = 0.5 * (tx + 4 * tx2 - 3 * tx3);
+      scratchWx3[px] = 0.5 * (-tx2 + tx3);
+    }
+
+    // Pass 1: Horizontal cubic resampling along each model latitude row
+    for (var r = 0; r < nLat; r++) {
+      var rBase = r * nLon;
+      var hBase = r * outW;
+      for (var x = 0; x < outW; x++) {
+        var v0 = fieldArr[(rBase + scratchJ0[x]) * numT + tIdx];
+        var v1 = fieldArr[(rBase + scratchJ1[x]) * numT + tIdx];
+        var v2 = fieldArr[(rBase + scratchJ2[x]) * numT + tIdx];
+        var v3 = fieldArr[(rBase + scratchJ3[x]) * numT + tIdx];
+        scratchHoriz[hBase + x] = scratchWx0[x] * v0 + scratchWx1[x] * v1 + scratchWx2[x] * v2 + scratchWx3[x] * v3;
+      }
+    }
+
+    // Pass 2: Vertical cubic resampling from North (py=0) to South (py=outH-1)
+    var latSpan = visBounds.maxLat - visBounds.minLat;
+    var hasMin = (clampMin !== undefined && clampMin !== null);
+    var hasMax = (clampMax !== undefined && clampMax !== null);
+
+    for (var py = 0; py < outH; py++) {
+      var lat = visBounds.maxLat - (py / (outH - 1)) * latSpan;
+      var fy = Math.max(0, Math.min(nLat - 1, (lat - wf.minLat) / wf.dLat));
+      var i1 = Math.min(nLat - 2, Math.max(0, Math.floor(fy)));
+      var ty = fy - i1;
+      var ty2 = ty * ty, ty3 = ty2 * ty;
+
+      var wy0 = 0.5 * (-ty + 2 * ty2 - ty3);
+      var wy1 = 0.5 * (2 - 5 * ty2 + 3 * ty3);
+      var wy2 = 0.5 * (ty + 4 * ty2 - 3 * ty3);
+      var wy3 = 0.5 * (-ty2 + ty3);
+
+      var row0 = Math.max(0, i1 - 1) * outW;
+      var row1 = i1 * outW;
+      var row2 = Math.min(nLat - 1, i1 + 1) * outW;
+      var row3 = Math.min(nLat - 1, i1 + 2) * outW;
+      var outBase = py * outW;
+
+      for (var c = 0; c < outW; c++) {
+        var val = wy0 * scratchHoriz[row0 + c] + wy1 * scratchHoriz[row1 + c] +
+                  wy2 * scratchHoriz[row2 + c] + wy3 * scratchHoriz[row3 + c];
+        if (hasMin && val < clampMin) val = clampMin;
+        if (hasMax && val > clampMax) val = clampMax;
+        outBuf[outBase + c] = val;
+      }
+    }
+    return outBuf;
+  }
+
+  // --- 4. PETTERSSEN (RK2) TRAJECTORY PHYSICS (UNCHANGED) ---
   function getWindAt(wf, lat, lon, tFloat) {
     var u = bilerpField(wf, wf.u, lat, lon, tFloat);
     if (u === null) return null;
@@ -377,7 +554,6 @@
     var curLat = startLat, curLon = startLon, clipped = false;
     var dtSub = 1.0 / SUBSTEPS;
 
-    // Forward integration from anchorTIdx
     for (var t = anchorTIdx; t < numT - 1; t++) {
       if (!clipped) {
         for (var s = 0; s < SUBSTEPS; s++) {
@@ -389,7 +565,6 @@
       traj[t + 1] = { lat: curLat, lon: curLon, level: wf.level, clipped: clipped };
     }
 
-    // Backward integration from anchorTIdx
     curLat = startLat; curLon = startLon; clipped = false;
     for (var tb = anchorTIdx; tb > 0; tb--) {
       if (!clipped) {
@@ -405,39 +580,35 @@
     return traj;
   }
 
-  // --- 4. BICUBIC CATMULL-ROM UPSAMPLER FOR CONTOURING ---
-  function catmullRom(p0, p1, p2, p3, t) {
-    var t2 = t * t, t3 = t2 * t;
-    return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
-  }
-
+  // --- 5. RECTANGULAR BICUBIC UPSAMPLER FOR MARCHING-SQUARES CONTOURS ---
   function buildUpsampledGrid(wf, fieldArr, tIdx, subDiv) {
-    var N = wf.gridN, numT = wf.times.length;
+    var nLat = wf.nLat, nLon = wf.nLon, numT = wf.times.length;
     var raw2D = [];
-    for (var r = 0; r < N; r++) {
-      var row = new Float32Array(N);
-      for (var c = 0; c < N; c++) {
-        row[c] = fieldArr[(r * N + c) * numT + tIdx];
+    for (var r = 0; r < nLat; r++) {
+      var row = new Float32Array(nLon);
+      for (var c = 0; c < nLon; c++) {
+        row[c] = fieldArr[(r * nLon + c) * numT + tIdx];
       }
       raw2D.push(row);
     }
 
-    var M = (N - 1) * subDiv + 1;
-    var grid = new Array(M);
+    var mLat = (nLat - 1) * subDiv + 1;
+    var mLon = (nLon - 1) * subDiv + 1;
+    var grid = new Array(mLat);
     var minV = Infinity, maxV = -Infinity;
 
-    for (var sr = 0; sr < M; sr++) {
+    for (var sr = 0; sr < mLat; sr++) {
       var fy = sr / subDiv;
-      var i1 = Math.min(N - 2, Math.floor(fy));
+      var i1 = Math.min(nLat - 2, Math.floor(fy));
       var ty = fy - i1;
-      var i0 = Math.max(0, i1 - 1), i2 = Math.min(N - 1, i1 + 1), i3 = Math.min(N - 1, i1 + 2);
+      var i0 = Math.max(0, i1 - 1), i2 = Math.min(nLat - 1, i1 + 1), i3 = Math.min(nLat - 1, i1 + 2);
 
-      var outRow = new Float32Array(M);
-      for (var sc = 0; sc < M; sc++) {
+      var outRow = new Float32Array(mLon);
+      for (var sc = 0; sc < mLon; sc++) {
         var fx = sc / subDiv;
-        var j1 = Math.min(N - 2, Math.floor(fx));
+        var j1 = Math.min(nLon - 2, Math.floor(fx));
         var tx = fx - j1;
-        var j0 = Math.max(0, j1 - 1), j2 = Math.min(N - 1, j1 + 1), j3 = Math.min(N - 1, j1 + 2);
+        var j0 = Math.max(0, j1 - 1), j2 = Math.min(nLon - 1, j1 + 1), j3 = Math.min(nLon - 1, j1 + 2);
 
         var col0 = catmullRom(raw2D[i0][j0], raw2D[i0][j1], raw2D[i0][j2], raw2D[i0][j3], tx);
         var col1 = catmullRom(raw2D[i1][j0], raw2D[i1][j1], raw2D[i1][j2], raw2D[i1][j3], tx);
@@ -451,14 +622,17 @@
       }
       grid[sr] = outRow;
     }
-    return { grid: grid, M: M, minV: minV, maxV: maxV, raw2D: raw2D };
+    return { grid: grid, mLat: mLat, mLon: mLon, minV: minV, maxV: maxV, raw2D: raw2D };
   }
 
   global.TracerEngine = {
     MODEL_REGISTRY: MODEL_REGISTRY,
+    MOISTURE_BASIN_PRESET: MOISTURE_BASIN_PRESET,
     loadNaturalEarthBasemap: loadNaturalEarthBasemap,
     fetchModelDomain: fetchModelDomain,
     bilerpField: bilerpField,
+    bicubicField: bicubicField,
+    sampleRasterBicubic: sampleRasterBicubic,
     getWindAt: getWindAt,
     computeSingleTrajectory: computeSingleTrajectory,
     buildUpsampledGrid: buildUpsampledGrid
