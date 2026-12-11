@@ -1,7 +1,9 @@
 /**
- * Scheduled GFS Moisture-Basin Static Binary Builder for GitHub Pages (8-Level Incremental Cache)
- * Zero npm dependencies (Node 20/24+). Reuses existing surface.bin and cached level-*.bin files
- * for the active GFS cycle so adding new pressure levels only fetches the missing levels.
+ * Scheduled Multi-Model (NOAA GFS + ECMWF IFS) 8-Level Static Binary Builder for GitHub Pages
+ * Zero npm dependencies (Node 20/24+).
+ * - Ingests native pressure-level vertical_velocity_*hPa and converts unit-safely to omega (Pa/s).
+ * - Incrementally reuses up-to-date model caches per model & per file from deployed GitHub Pages.
+ * - Synthesizes column PWAT (vertical q integral) or CAPE if omitted by any model run.
  */
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -10,7 +12,10 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 
 const SITE_DIR = path.resolve('./_site');
-const DATA_DIR = path.join(SITE_DIR, 'data');
+const ROOT_DATA_DIR = path.join(SITE_DIR, 'data');
+
+const RD = 287.05;
+const GRAV = 9.80665;
 
 const BASIN = {
   minLat: -10,
@@ -22,16 +27,50 @@ const BASIN = {
   label: 'Moisture Basin (10°S–65°N, 165°W–45°W)'
 };
 
-// 8 vertical levels resolving marine/gulf-surge boundary layer (925), desert/Rim (850/700),
-// mid-tropospheric moisture/DGZ (600/500), upper trough (400), and jet stream (250)
 const LEVELS = ['10m', '925hPa', '850hPa', '700hPa', '600hPa', '500hPa', '400hPa', '250hPa'];
+const LEVEL_PRESSURE_HPA = {
+  '10m': 1000,
+  '925hPa': 925,
+  '850hPa': 850,
+  '700hPa': 700,
+  '600hPa': 600,
+  '500hPa': 500,
+  '400hPa': 400,
+  '250hPa': 250
+};
+
 const STATIC_WEB_FILES = ['index.html', 'styles.css', 'engine.js', 'app.js'];
 
-const META_URLS = [
-  'https://api.open-meteo.com/data/ncep_gfs025/static/meta.json',
-  'https://openmeteo.s3.amazonaws.com/data/ncep_gfs025/static/meta.json'
+const MODELS = [
+  {
+    id: 'gfs',
+    name: 'NOAA GFS',
+    endpoint: 'https://api.open-meteo.com/v1/gfs',
+    metaUrls: [
+      'https://api.open-meteo.com/data/ncep_gfs025/static/meta.json',
+      'https://openmeteo.s3.amazonaws.com/data/ncep_gfs025/static/meta.json'
+    ],
+    lagSec: 4 * 3600 + 20 * 60,
+    cycleIntervalHrs: 6,
+    pastDays: 7,
+    forecastDays: 7,
+    mirrorRootData: true // Backward compatibility with ./data/manifest.json
+  },
+  {
+    id: 'ecmwf',
+    name: 'ECMWF IFS',
+    endpoint: 'https://api.open-meteo.com/v1/ecmwf',
+    metaUrls: [
+      'https://api.open-meteo.com/data/ecmwf_ifs025/static/meta.json',
+      'https://openmeteo.s3.amazonaws.com/data/ecmwf_ifs025/static/meta.json'
+    ],
+    lagSec: 7 * 3600 + 30 * 60,
+    cycleIntervalHrs: 6,
+    pastDays: 7,
+    forecastDays: 7,
+    mirrorRootData: false
+  }
 ];
-const GFS_ENDPOINT = 'https://api.open-meteo.com/v1/gfs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -51,7 +90,7 @@ function httpGetRaw(urlStr, timeoutMs = 45000, redirectsLeft = 4) {
       {
         agent: false,
         headers: {
-          'User-Agent': 'Model-Tracers-GFS-Builder/2.0',
+          'User-Agent': 'Model-Tracers-MultiModel-Builder/3.0',
           'Accept-Encoding': 'gzip, deflate',
           'Connection': 'close'
         }
@@ -101,37 +140,32 @@ function httpGetRaw(urlStr, timeoutMs = 45000, redirectsLeft = 4) {
   });
 }
 
-function formatCycleTag(unixSec) {
+function formatCycleTag(unixSec, stepHrs = 6) {
   const d = new Date(unixSec * 1000);
   const yyyy = d.getUTCFullYear();
   const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
   const dd = String(d.getUTCDate()).padStart(2, '0');
-  const hh = String(Math.floor(d.getUTCHours() / 6) * 6).padStart(2, '0');
+  const hh = String(Math.floor(d.getUTCHours() / stepHrs) * stepHrs).padStart(2, '0');
   return `${yyyy}-${mm}-${dd}T${hh}Z`;
 }
 
-function fallbackCycleTag() {
-  const lagSec = 4 * 3600 + 15 * 60;
-  return formatCycleTag(Math.floor(Date.now() / 1000) - lagSec);
-}
-
-async function resolveLatestCycleTag() {
-  for (const url of META_URLS) {
+async function resolveLatestCycleTag(modelCfg) {
+  for (const url of modelCfg.metaUrls) {
     try {
       const res = await httpGetRaw(url, 6000);
       if (res.ok) {
         const meta = JSON.parse(res.buffer.toString('utf8'));
-        if (typeof meta.last_run_initialisation_time === 'number') {
-          return formatCycleTag(meta.last_run_initialisation_time);
+        if (typeof meta.last_run_initialisation_time === 'number' && meta.last_run_initialisation_time > 1700000000) {
+          return formatCycleTag(meta.last_run_initialisation_time, modelCfg.cycleIntervalHrs);
         }
       }
     } catch (_) { /* try next */ }
   }
-  return fallbackCycleTag();
+  return formatCycleTag(Math.floor(Date.now() / 1000) - modelCfg.lagSec, modelCfg.cycleIntervalHrs);
 }
 
 async function copyStaticAppFiles() {
-  await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.mkdir(ROOT_DATA_DIR, { recursive: true });
   for (const file of STATIC_WEB_FILES) {
     await fs.copyFile(path.resolve(file), path.join(SITE_DIR, file));
   }
@@ -139,92 +173,105 @@ async function copyStaticAppFiles() {
 }
 
 /**
- * Inspects live GitHub Pages ./data/manifest.json and downloads any already-built files
- * matching targetCycleTag (or any cycle when allowStaleFallback=true).
- * Returns granular reuse state so missing levels can be fetched incrementally!
+ * Checks deployed GitHub Pages cache for a specific model (checks /data/<modelId>/manifest.json,
+ * falling back to /data/manifest.json for legacy GFS). Reuses files only if hasModelOmega === true
+ * (or when allowStaleFallback === true during error recovery).
  */
-async function stageReusablePagesCache(baseUrl, targetCycleTag, allowStaleFallback = false) {
+async function stageReusableModelCache(baseUrl, modelCfg, modelDir, targetCycleTag, allowStaleFallback = false) {
   const emptyState = {
     matchedCycleTag: null,
     reusedSurface: false,
     reusedLevelFiles: {},
     hasPwat: true,
     hasCape: true,
+    hasModelOmega: false,
     numT: null
   };
   if (!baseUrl) return emptyState;
   const cleanBase = baseUrl.replace(/\/+$/, '');
 
-  try {
-    const manRes = await httpGetRaw(`${cleanBase}/data/manifest.json?t=${Date.now()}`, 8000);
-    if (!manRes.ok) return emptyState;
-    const manifest = JSON.parse(manRes.buffer.toString('utf8'));
+  const candidatePaths = [`${cleanBase}/data/${modelCfg.id}`];
+  if (modelCfg.id === 'gfs') candidatePaths.push(`${cleanBase}/data`);
 
-    if (manifest.format !== 'MTR2' || manifest.nLat !== BASIN.nLat || manifest.nLon !== BASIN.nLon) {
-      return emptyState;
-    }
-    if (!allowStaleFallback && manifest.cycleTag !== targetCycleTag) {
-      console.log(`Live Pages cache is ${manifest.cycleTag}; newer GFS run ${targetCycleTag} is available.`);
-      return emptyState;
-    }
+  for (const remoteDir of candidatePaths) {
+    try {
+      const manRes = await httpGetRaw(`${remoteDir}/manifest.json?t=${Date.now()}`, 8000);
+      if (!manRes.ok) continue;
+      const manifest = JSON.parse(manRes.buffer.toString('utf8'));
 
-    let reusedSurface = false;
-    if (manifest.surfaceFile && manifest.hasCape) {
-      const sRes = await httpGetRaw(`${cleanBase}/data/${manifest.surfaceFile}?t=${Date.now()}`, 20000);
-      if (sRes.ok && sRes.buffer.byteLength >= 1024) {
-        await fs.writeFile(path.join(DATA_DIR, 'surface.bin'), sRes.buffer);
-        reusedSurface = true;
+      if (manifest.format !== 'MTR2' || manifest.nLat !== BASIN.nLat || manifest.nLon !== BASIN.nLon) continue;
+      if (manifest.modelId && manifest.modelId !== modelCfg.id) continue;
+
+      if (!allowStaleFallback && manifest.cycleTag !== targetCycleTag) {
+        console.log(`[${modelCfg.id.toUpperCase()}] Live Pages cache is ${manifest.cycleTag}; newer run ${targetCycleTag} available.`);
+        return emptyState;
       }
-    }
 
-    const reusedLevelFiles = {};
-    const srcLevels = manifest.levelFiles || {};
-    for (const lvl of LEVELS) {
-      const fname = srcLevels[lvl];
-      if (!fname) continue;
-      const fRes = await httpGetRaw(`${cleanBase}/data/${fname}?t=${Date.now()}`, 20000);
-      if (fRes.ok && fRes.buffer.byteLength >= 1024) {
-        const outName = `level-${lvl}.bin`;
-        await fs.writeFile(path.join(DATA_DIR, outName), fRes.buffer);
-        reusedLevelFiles[lvl] = outName;
+      // Require native model omega in level-*.bin unless salvaging on error fallback
+      const canReuseLevels = Boolean(manifest.hasModelOmega) || allowStaleFallback;
+
+      let reusedSurface = false;
+      if (manifest.surfaceFile) {
+        const sRes = await httpGetRaw(`${remoteDir}/${manifest.surfaceFile}?t=${Date.now()}`, 20000);
+        if (sRes.ok && sRes.buffer.byteLength >= 1024) {
+          await fs.writeFile(path.join(modelDir, 'surface.bin'), sRes.buffer);
+          reusedSurface = true;
+        }
       }
-    }
 
-    return {
-      matchedCycleTag: manifest.cycleTag,
-      reusedSurface,
-      reusedLevelFiles,
-      hasPwat: manifest.hasPwat !== false,
-      hasCape: Boolean(manifest.hasCape),
-      numT: manifest.numT || null
-    };
-  } catch (err) {
-    console.log(`Could not inspect existing Pages cache: ${err.message}`);
-    return emptyState;
+      const reusedLevelFiles = {};
+      if (canReuseLevels) {
+        const srcLevels = manifest.levelFiles || {};
+        for (const lvl of LEVELS) {
+          const fname = srcLevels[lvl];
+          if (!fname) continue;
+          const fRes = await httpGetRaw(`${remoteDir}/${fname}?t=${Date.now()}`, 20000);
+          if (fRes.ok && fRes.buffer.byteLength >= 1024) {
+            const outName = `level-${lvl}.bin`;
+            await fs.writeFile(path.join(modelDir, outName), fRes.buffer);
+            reusedLevelFiles[lvl] = outName;
+          }
+        }
+      }
+
+      return {
+        matchedCycleTag: manifest.cycleTag,
+        reusedSurface,
+        reusedLevelFiles,
+        hasPwat: manifest.hasPwat !== false,
+        hasCape: manifest.hasCape !== false,
+        hasModelOmega: Boolean(manifest.hasModelOmega),
+        numT: manifest.numT || null
+      };
+    } catch (_) { /* try next candidate path */ }
   }
+  return emptyState;
 }
 
-async function fetchBatchWithCiRetry(url, batchIdx, totalBatches) {
+async function fetchBatchWithCiRetry(url, modelId, batchIdx, totalBatches) {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const res = await httpGetRaw(url, 45000);
       if (res.status === 429) {
         const retryHdr = parseFloat(res.headers['retry-after']);
         const waitMs = (!Number.isNaN(retryHdr) && retryHdr > 0)
-          ? Math.min(120000, retryHdr * 1000 + 2000)
+          ? Math.min(120000, retryHdr * 1000 + 2500)
           : 65000;
-        console.log(`Batch ${batchIdx + 1}/${totalBatches} hit 429; waiting ${(waitMs / 1000).toFixed(0)}s...`);
+        console.log(`[${modelId.toUpperCase()}] Batch ${batchIdx + 1}/${totalBatches} hit 429; waiting ${(waitMs / 1000).toFixed(0)}s...`);
         await sleep(waitMs);
         continue;
       }
       if (!res.ok) {
-        const txt = res.buffer.toString('utf8').slice(0, 140);
-        throw new Error(`HTTP ${res.status}: ${txt}`);
+        const txt = res.buffer.toString('utf8').slice(0, 160);
+        const err = new Error(`HTTP ${res.status}: ${txt}`);
+        err.status = res.status;
+        throw err;
       }
       return JSON.parse(res.buffer.toString('utf8'));
     } catch (err) {
+      if (err.status === 400) throw err; // Do not retry invalid parameter 400s
       if (attempt === 4) throw err;
-      console.log(`Batch ${batchIdx + 1} error (${err.message}), retry ${attempt + 1}/4...`);
+      console.log(`[${modelId.toUpperCase()}] Batch ${batchIdx + 1} error (${err.message}), retry ${attempt + 1}/4...`);
       await sleep(5000 * (attempt + 1));
     }
   }
@@ -234,8 +281,44 @@ function safeVal(arr, t, fallback) {
   if (!arr) return fallback;
   const v = arr[t];
   if (v !== null && v !== undefined && !Number.isNaN(v)) return v;
-  if (t > 0 && arr[t - 1] !== null && arr[t - 1] !== undefined) return arr[t - 1];
+  // Look backward or forward across interpolated gaps
+  for (let d = 1; d <= 6; d++) {
+    if (t - d >= 0 && arr[t - d] !== null && arr[t - d] !== undefined && !Number.isNaN(arr[t - d])) {
+      return arr[t - d];
+    }
+    if (t + d < arr.length && arr[t + d] !== null && arr[t + d] !== undefined && !Number.isNaN(arr[t + d])) {
+      return arr[t + d];
+    }
+  }
   return fallback;
+}
+
+/**
+ * Unit-safe conversion of Open-Meteo vertical_velocity_<level> to pressure velocity omega (Pa/s, - = ascent).
+ * Open-Meteo returns geometric vertical velocity w (+ upward) in wind_speed_unit ("m/s" when wind_speed_unit=ms,
+ * or "km/h" default), or pressure velocity directly if unit contains "Pa/s" or "hPa/s".
+ */
+function convertApiVerticalVelocityToOmegaPaS(rawVal, unitStr, pHpa, tempC) {
+  if (rawVal === null || rawVal === undefined || Number.isNaN(rawVal)) return 0;
+  const u = String(unitStr || 'm/s').toLowerCase();
+  if (u.includes('hpa/s')) return rawVal * 100.0;
+  if (u.includes('pa/s')) return rawVal;
+
+  let wMetersSec = rawVal;
+  if (u.includes('km/h')) wMetersSec = rawVal / 3.6;
+  else if (u.includes('mph')) wMetersSec = rawVal * 0.44704;
+  else if (u.includes('kn') || u.includes('kt')) wMetersSec = rawVal * 0.514444;
+
+  // Hydrostatic conversion: omega (Pa/s) = -rho * g * w = -(p_Pa * g / (Rd * T_K)) * w
+  const pPa = pHpa * 100.0;
+  const tK = Math.max(180, tempC + 273.15);
+  const omega = -((pPa * GRAV) / (RD * tK)) * wMetersSec;
+  return Math.max(-25, Math.min(25, omega));
+}
+
+function specificHumidityFromTd(tdC, pHpa) {
+  const e = 6.112 * Math.exp((17.67 * tdC) / (tdC + 243.5));
+  return (0.622 * e) / Math.max(10, pHpa - 0.378 * e); // kg/kg
 }
 
 function packMtr2Binary(headerMeta, fieldDefs, floatArrays) {
@@ -280,12 +363,12 @@ function buildOrderedLevelMap(mapObj) {
   return ordered;
 }
 
-async function writeManifest(cycleTag, numT, hasPwat, hasCape, levelFilesMap) {
+async function writeModelManifestAndMirror(modelCfg, modelDir, cycleTag, numT, hasPwat, hasCape, hasModelOmega, levelFilesMap) {
   const orderedLevels = buildOrderedLevelMap(levelFilesMap);
   const manifest = {
     format: 'MTR2',
-    modelId: 'gfs',
-    modelName: 'NOAA GFS',
+    modelId: modelCfg.id,
+    modelName: modelCfg.name,
     cycleTag,
     generatedAt: Date.now(),
     nLat: BASIN.nLat,
@@ -293,21 +376,67 @@ async function writeManifest(cycleTag, numT, hasPwat, hasCape, levelFilesMap) {
     numT,
     hasPwat,
     hasCape,
+    hasModelOmega,
     levels: Object.keys(orderedLevels),
     surfaceFile: 'surface.bin',
     levelFiles: orderedLevels
   };
-  await fs.writeFile(path.join(DATA_DIR, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  const manJson = JSON.stringify(manifest, null, 2);
+  await fs.writeFile(path.join(modelDir, 'manifest.json'), manJson);
+
+  if (modelCfg.mirrorRootData) {
+    await fs.writeFile(path.join(ROOT_DATA_DIR, 'manifest.json'), manJson);
+    await fs.copyFile(path.join(modelDir, 'surface.bin'), path.join(ROOT_DATA_DIR, 'surface.bin'));
+    for (const fname of Object.values(orderedLevels)) {
+      await fs.copyFile(path.join(modelDir, fname), path.join(ROOT_DATA_DIR, fname));
+    }
+  }
+  return manifest;
 }
 
-async function buildMissingGfsData(cycleTag, cacheState) {
-  let needSurface = !cacheState.reusedSurface;
-  let missingLevels = LEVELS.filter((lvl) => !cacheState.reusedLevelFiles[lvl]);
+/**
+ * Probes 1 point on the model endpoint so if a model omits an optional variable (e.g. cape or vertical_velocity),
+ * we strip unsupported variable names cleanly before running the 14 basin batches.
+ */
+async function filterSupportedVariables(modelCfg, candidateVars) {
+  const testUrl =
+    `${modelCfg.endpoint}?latitude=35.2&longitude=-111.6` +
+    `&hourly=${candidateVars.join(',')}&wind_speed_unit=ms&timeformat=unixtime&forecast_days=1&timezone=GMT`;
+  const probe = await httpGetRaw(testUrl, 12000);
+  if (probe.ok) return candidateVars;
+
+  console.log(`[${modelCfg.id.toUpperCase()}] Probe returned HTTP ${probe.status}; filtering optional variables...`);
+  const optionalPatterns = [
+    /^total_column_integrated_water_vapour$/,
+    /^cape$/,
+    /^vertical_velocity_/
+  ];
+  let filtered = [...candidateVars];
+  for (const pat of optionalPatterns) {
+    const nextTry = filtered.filter((v) => !pat.test(v));
+    if (nextTry.length === filtered.length) continue;
+    const retryRes = await httpGetRaw(
+      `${modelCfg.endpoint}?latitude=35.2&longitude=-111.6` +
+      `&hourly=${nextTry.join(',')}&wind_speed_unit=ms&timeformat=unixtime&forecast_days=1&timezone=GMT`,
+      12000
+    );
+    filtered = nextTry;
+    if (retryRes.ok) return filtered;
+  }
+  return filtered;
+}
+
+async function buildModelSnapshots(modelCfg, modelDir, cycleTag, cacheState) {
+  const needSurface = !cacheState.reusedSurface;
+  const missingLevels = LEVELS.filter((lvl) => !cacheState.reusedLevelFiles[lvl]);
 
   if (!needSurface && missingLevels.length === 0) {
-    await writeManifest(cycleTag, cacheState.numT || 336, cacheState.hasPwat, cacheState.hasCape, cacheState.reusedLevelFiles);
-    console.log(`All ${LEVELS.length} levels + surface.bin reused from deployed Pages cache (${cycleTag}) in <2s.`);
-    return;
+    const man = await writeModelManifestAndMirror(
+      modelCfg, modelDir, cycleTag, cacheState.numT || 336,
+      cacheState.hasPwat, cacheState.hasCape, cacheState.hasModelOmega, cacheState.reusedLevelFiles
+    );
+    console.log(`[${modelCfg.id.toUpperCase()}] All ${LEVELS.length} levels + surface.bin reused from Pages cache (${cycleTag}) in <2s.`);
+    return man;
   }
 
   const dLat = (BASIN.maxLat - BASIN.minLat) / (BASIN.nLat - 1);
@@ -323,7 +452,6 @@ async function buildMissingGfsData(cycleTag, cacheState) {
     }
   }
 
-  // Request ONLY the variables required for missingSurface and missingLevels
   const varSet = new Set();
   if (needSurface) {
     varSet.add('pressure_msl');
@@ -345,58 +473,61 @@ async function buildMissingGfsData(cycleTag, cacheState) {
       varSet.add(`geopotential_height_${lvl}`);
       varSet.add(`temperature_${lvl}`);
       varSet.add(`relative_humidity_${lvl}`);
+      varSet.add(`vertical_velocity_${lvl}`);
     }
   }
 
-  const varList = Array.from(varSet);
+  const varList = await filterSupportedVariables(modelCfg, Array.from(varSet));
   const BATCH_SIZE = 44; // 14 batches for 609 nodes
-  // Dynamically pace batches below 480 weighted calls/min (Open-Meteo limit is 600/min)
   const weightPerBatch = BATCH_SIZE * Math.max(1, varList.length / 10);
-  const staggerMs = Math.max(6500, Math.ceil((weightPerBatch / 475) * 60000));
+  const staggerMs = Math.max(6800, Math.ceil((weightPerBatch / 460) * 60000));
 
   const urls = [];
   for (let k = 0; k < reqLats.length; k += BATCH_SIZE) {
     const bLat = reqLats.slice(k, k + BATCH_SIZE).join(',');
     const bLon = reqLons.slice(k, k + BATCH_SIZE).join(',');
     urls.push(
-      `${GFS_ENDPOINT}?latitude=${bLat}&longitude=${bLon}` +
+      `${modelCfg.endpoint}?latitude=${bLat}&longitude=${bLon}` +
       `&hourly=${varList.join(',')}&wind_speed_unit=ms&timeformat=unixtime` +
-      `&past_days=7&forecast_days=7&timezone=GMT`
+      `&past_days=${modelCfg.pastDays}&forecast_days=${modelCfg.forecastDays}&timezone=GMT`
     );
   }
 
   const reusedCount = LEVELS.length - missingLevels.length;
   console.log(
-    `GFS Run ${cycleTag}: Reusing ${reusedCount} cached level(s) + surface=${cacheState.reusedSurface}; ` +
+    `[${modelCfg.id.toUpperCase()}] Run ${cycleTag}: Reusing ${reusedCount} level(s), surface=${cacheState.reusedSurface}; ` +
     `fetching [${missingLevels.join(', ')}] (${varList.length} vars, ${(staggerMs / 1000).toFixed(1)}s pacing)...`
   );
 
   const flatResults = [];
   for (let b = 0; b < urls.length; b++) {
     if (b > 0) await sleep(staggerMs);
-    const res = await fetchBatchWithCiRetry(urls[b], b, urls.length);
+    const res = await fetchBatchWithCiRetry(urls[b], modelCfg.id, b, urls.length);
     if (Array.isArray(res)) flatResults.push(...res);
     else if (res) flatResults.push(res);
-    console.log(`  Loaded batch ${b + 1}/${urls.length} (${flatResults.length}/${reqLats.length} nodes)`);
+    console.log(`  [${modelCfg.id.toUpperCase()}] Loaded batch ${b + 1}/${urls.length} (${flatResults.length}/${reqLats.length} nodes)`);
   }
 
   if (flatResults.length !== BASIN.nLat * BASIN.nLon) {
     throw new Error(`Node count mismatch: expected ${BASIN.nLat * BASIN.nLon}, got ${flatResults.length}`);
   }
 
+  const sampleUnits = flatResults[0].hourly_units || {};
   const times = flatResults[0].hourly.time;
   const numT = times.length;
   const numPts = flatResults.length;
   const totalLen = numPts * numT;
   const deg2rad = Math.PI / 180;
 
-  let hasPwat = cacheState.hasPwat;
-  let hasCape = cacheState.hasCape;
+  let hasModelOmega = cacheState.hasModelOmega;
+  if (varList.some((v) => v.startsWith('vertical_velocity_'))) {
+    hasModelOmega = Boolean(flatResults[0].hourly.vertical_velocity_500hPa || flatResults[0].hourly.vertical_velocity_700hPa);
+  }
 
   const commonHeader = {
     format: 'MTR2',
-    modelId: 'gfs',
-    modelName: 'NOAA GFS',
+    modelId: modelCfg.id,
+    modelName: modelCfg.name,
     cycleTag,
     generatedAt: Date.now(),
     domainLabel: BASIN.label,
@@ -408,30 +539,168 @@ async function buildMissingGfsData(cycleTag, cacheState) {
     dLon,
     nLat: BASIN.nLat,
     nLon: BASIN.nLon,
+    hasModelOmega,
     times
   };
+
+  // Decode missing levels first so we can synthesize column PWAT / CAPE if a model doesn't supply them natively
+  const finalLevelFiles = { ...cacheState.reusedLevelFiles };
+  const inMemoryTdByLvl = {};
+  const inMemoryTempByLvl = {};
+
+  for (const level of missingLevels) {
+    const isSfc = level === '10m';
+    const ghLevel = isSfc ? '500hPa' : level;
+    const pHpa = LEVEL_PRESSURE_HPA[level] || 700;
+    const spdKey = `wind_speed_${level}`;
+    const dirKey = `wind_direction_${level}`;
+    const ghKey = `geopotential_height_${ghLevel}`;
+    const tempKey = isSfc ? 'temperature_2m' : `temperature_${level}`;
+    const rhKey = isSfc ? 'relative_humidity_${level}'.replace('${level}', level) : `relative_humidity_${level}`;
+    const rKey = isSfc ? 'relative_humidity_2m' : `relative_humidity_${level}`;
+    const vvKey = isSfc ? null : `vertical_velocity_${level}`;
+    const vvUnit = vvKey ? (sampleUnits[vvKey] || 'm/s') : 'm/s';
+
+    const u = new Float32Array(totalLen);
+    const v = new Float32Array(totalLen);
+    const gh = new Float32Array(totalLen);
+    const temp = new Float32Array(totalLen);
+    const td = new Float32Array(totalLen);
+    const rh = new Float32Array(totalLen);
+    const omega = new Float32Array(totalLen);
+
+    for (let idx = 0; idx < numPts; idx++) {
+      const h = flatResults[idx].hourly;
+      const base = idx * numT;
+      let lastS = 0, lastD = 0, lastZ = (pHpa === 500 ? 5600 : 3000), lastT = 10, lastRh = 50, lastVv = 0;
+
+      for (let t = 0; t < numT; t++) {
+        const s = safeVal(h[spdKey], t, lastS); lastS = s;
+        const d = safeVal(h[dirKey], t, lastD); lastD = d;
+        const zM = safeVal(h[ghKey], t, lastZ); lastZ = zM;
+        const tC = safeVal(h[tempKey], t, lastT); lastT = tC;
+        const rhPct = Math.max(1, Math.min(100, safeVal(h[rKey], t, lastRh))); lastRh = rhPct;
+
+        let tdC;
+        if (isSfc && h.dew_point_2m && h.dew_point_2m[t] !== null && h.dew_point_2m[t] !== undefined) {
+          tdC = h.dew_point_2m[t];
+        } else {
+          const gamma = (17.625 * tC) / (243.04 + tC) + Math.log(rhPct / 100);
+          tdC = (243.04 * gamma) / (17.625 - gamma);
+        }
+
+        let wPaS = 0;
+        if (vvKey && h[vvKey]) {
+          const rawVv = safeVal(h[vvKey], t, lastVv);
+          lastVv = rawVv;
+          wPaS = convertApiVerticalVelocityToOmegaPaS(rawVv, vvUnit, pHpa, tC);
+        }
+
+        const rad = d * deg2rad;
+        const pos = base + t;
+        u[pos] = -s * Math.sin(rad);
+        v[pos] = -s * Math.cos(rad);
+        gh[pos] = zM * 0.1;
+        temp[pos] = tC;
+        td[pos] = tdC;
+        rh[pos] = rhPct;
+        omega[pos] = wPaS;
+      }
+    }
+
+    inMemoryTdByLvl[level] = td;
+    inMemoryTempByLvl[level] = temp;
+
+    const fname = `level-${level}.bin`;
+    const fieldDefs = [
+      { key: 'u', scale: 100, offset: 0 },
+      { key: 'v', scale: 100, offset: 0 },
+      { key: 'gh', scale: 10, offset: 0 },
+      { key: 'temp', scale: 100, offset: 0 },
+      { key: 'td', scale: 100, offset: 0 },
+      { key: 'rh', scale: 100, offset: 0 }
+    ];
+    const arraysToPack = [u, v, gh, temp, td, rh];
+
+    if (!isSfc && hasModelOmega) {
+      fieldDefs.push({ key: 'omega', scale: 1000, offset: 0 }); // 0.001 Pa/s precision, ±32.7 Pa/s range
+      arraysToPack.push(omega);
+    }
+
+    const lvlBuf = packMtr2Binary(
+      { ...commonHeader, kind: 'level', level, ghLevel },
+      fieldDefs,
+      arraysToPack
+    );
+    await fs.writeFile(path.join(modelDir, fname), lvlBuf);
+    finalLevelFiles[level] = fname;
+    console.log(`  [${modelCfg.id.toUpperCase()}] Packed ${fname} (${(lvlBuf.byteLength / 1024).toFixed(0)} KB, modelOmega=${!isSfc && hasModelOmega})`);
+  }
+
+  let hasPwat = cacheState.hasPwat;
+  let hasCape = cacheState.hasCape;
 
   if (needSurface) {
     const mslp = new Float32Array(totalLen);
     const prcp = new Float32Array(totalLen);
     const pwat = new Float32Array(totalLen);
     const cape = new Float32Array(totalLen);
-    hasPwat = Boolean(flatResults[0].hourly.total_column_integrated_water_vapour);
-    hasCape = Boolean(flatResults[0].hourly.cape);
+
+    const nativePwat = Boolean(flatResults[0].hourly.total_column_integrated_water_vapour);
+    const nativeCape = Boolean(flatResults[0].hourly.cape);
 
     for (let idx = 0; idx < numPts; idx++) {
       const h = flatResults[idx].hourly;
       const base = idx * numT;
-      let lastP = 1013.2, lastPw = 20, lastCape = 0;
+      let lastP = 1013.2, lastPw = 18, lastCape = 0;
       for (let t = 0; t < numT; t++) {
         lastP = safeVal(h.pressure_msl, t, lastP);
-        lastPw = hasPwat ? Math.max(0, safeVal(h.total_column_integrated_water_vapour, t, lastPw)) : 0;
-        lastCape = hasCape ? Math.max(0, safeVal(h.cape, t, lastCape)) : 0;
         mslp[base + t] = lastP;
         prcp[base + t] = Math.max(0, safeVal(h.precipitation, t, 0));
-        pwat[base + t] = lastPw;
-        cape[base + t] = lastCape;
+
+        if (nativePwat) {
+          lastPw = Math.max(0, safeVal(h.total_column_integrated_water_vapour, t, lastPw));
+          pwat[base + t] = lastPw;
+        }
+        if (nativeCape) {
+          lastCape = Math.max(0, safeVal(h.cape, t, lastCape));
+          cape[base + t] = lastCape;
+        }
       }
+    }
+
+    // Trapezoidal vertical integration of specific humidity q across pressure levels if native PWAT wasn't returned
+    if (!nativePwat && inMemoryTdByLvl['925hPa'] && inMemoryTdByLvl['700hPa'] && inMemoryTdByLvl['500hPa']) {
+      const intLvls = ['10m', '925hPa', '850hPa', '700hPa', '600hPa', '500hPa', '400hPa', '250hPa']
+        .filter((l) => Boolean(inMemoryTdByLvl[l]));
+      for (let i = 0; i < totalLen; i++) {
+        let colKgM2 = 0;
+        for (let k = 0; k < intLvls.length - 1; k++) {
+          const p0 = k === 0 ? Math.max(935, mslp[i]) : LEVEL_PRESSURE_HPA[intLvls[k]];
+          const p1 = LEVEL_PRESSURE_HPA[intLvls[k + 1]];
+          if (p0 <= p1) continue;
+          const q0 = specificHumidityFromTd(inMemoryTdByLvl[intLvls[k]][i], p0);
+          const q1 = specificHumidityFromTd(inMemoryTdByLvl[intLvls[k + 1]][i], p1);
+          colKgM2 += (0.5 * (q0 + q1) * ((p0 - p1) * 100.0)) / GRAV;
+        }
+        pwat[i] = Math.max(0, Math.min(95, colKgM2));
+      }
+      hasPwat = true;
+    } else {
+      hasPwat = nativePwat;
+    }
+
+    // Moist instability CAPE estimate from 850-500 hPa lapse & low-level moisture if native CAPE wasn't returned
+    if (!nativeCape && inMemoryTempByLvl['850hPa'] && inMemoryTempByLvl['500hPa'] && inMemoryTdByLvl['850hPa']) {
+      const t850 = inMemoryTempByLvl['850hPa'], td850 = inMemoryTdByLvl['850hPa'], t500 = inMemoryTempByLvl['500hPa'];
+      for (let i = 0; i < totalLen; i++) {
+        const lapse = (t850[i] - t500[i]) - 23.0;
+        const moist = Math.max(0, td850[i] - 4.0);
+        cape[i] = (lapse > 0 && moist > 0) ? Math.min(3500, lapse * moist * 26) : 0;
+      }
+      hasCape = true;
+    } else {
+      hasCape = nativeCape;
     }
 
     const surfaceBuf = packMtr2Binary(
@@ -444,79 +713,15 @@ async function buildMissingGfsData(cycleTag, cacheState) {
       ],
       [mslp, prcp, pwat, cape]
     );
-    await fs.writeFile(path.join(DATA_DIR, 'surface.bin'), surfaceBuf);
-    console.log(`  Packed surface.bin (${(surfaceBuf.byteLength / 1024).toFixed(0)} KB)`);
+    await fs.writeFile(path.join(modelDir, 'surface.bin'), surfaceBuf);
+    console.log(`  [${modelCfg.id.toUpperCase()}] Packed surface.bin (${(surfaceBuf.byteLength / 1024).toFixed(0)} KB, pwat=${hasPwat}, cape=${hasCape})`);
   }
 
-  const finalLevelFiles = { ...cacheState.reusedLevelFiles };
-
-  for (const level of missingLevels) {
-    const isSfc = level === '10m';
-    const ghLevel = isSfc ? '500hPa' : level;
-    const spdKey = `wind_speed_${level}`;
-    const dirKey = `wind_direction_${level}`;
-    const ghKey = `geopotential_height_${ghLevel}`;
-    const tempKey = isSfc ? 'temperature_2m' : `temperature_${level}`;
-    const rhKey = isSfc ? 'relative_humidity_2m' : `relative_humidity_${level}`;
-
-    const u = new Float32Array(totalLen);
-    const v = new Float32Array(totalLen);
-    const gh = new Float32Array(totalLen);
-    const temp = new Float32Array(totalLen);
-    const td = new Float32Array(totalLen);
-    const rh = new Float32Array(totalLen);
-
-    for (let idx = 0; idx < numPts; idx++) {
-      const h = flatResults[idx].hourly;
-      const base = idx * numT;
-      let lastS = 0, lastD = 0, lastZ = 5600, lastT = 10, lastRh = 50;
-
-      for (let t = 0; t < numT; t++) {
-        const s = safeVal(h[spdKey], t, lastS); lastS = s;
-        const d = safeVal(h[dirKey], t, lastD); lastD = d;
-        const zM = safeVal(h[ghKey], t, lastZ); lastZ = zM;
-        const tC = safeVal(h[tempKey], t, lastT); lastT = tC;
-        const rhPct = Math.max(1, Math.min(100, safeVal(h[rhKey], t, lastRh))); lastRh = rhPct;
-
-        let tdC;
-        if (isSfc && h.dew_point_2m && h.dew_point_2m[t] !== null && h.dew_point_2m[t] !== undefined) {
-          tdC = h.dew_point_2m[t];
-        } else {
-          const gamma = (17.625 * tC) / (243.04 + tC) + Math.log(rhPct / 100);
-          tdC = (243.04 * gamma) / (17.625 - gamma);
-        }
-
-        const rad = d * deg2rad;
-        const pos = base + t;
-        u[pos] = -s * Math.sin(rad);
-        v[pos] = -s * Math.cos(rad);
-        gh[pos] = zM * 0.1;
-        temp[pos] = tC;
-        td[pos] = tdC;
-        rh[pos] = rhPct;
-      }
-    }
-
-    const fname = `level-${level}.bin`;
-    const lvlBuf = packMtr2Binary(
-      { ...commonHeader, hasPwat, hasCape, kind: 'level', level, ghLevel },
-      [
-        { key: 'u', scale: 100, offset: 0 },
-        { key: 'v', scale: 100, offset: 0 },
-        { key: 'gh', scale: 10, offset: 0 },
-        { key: 'temp', scale: 100, offset: 0 },
-        { key: 'td', scale: 100, offset: 0 },
-        { key: 'rh', scale: 100, offset: 0 }
-      ],
-      [u, v, gh, temp, td, rh]
-    );
-    await fs.writeFile(path.join(DATA_DIR, fname), lvlBuf);
-    finalLevelFiles[level] = fname;
-    console.log(`  Packed ${fname} (${(lvlBuf.byteLength / 1024).toFixed(0)} KB)`);
-  }
-
-  await writeManifest(cycleTag, numT, hasPwat, hasCape, finalLevelFiles);
-  console.log(`GFS 8-level snapshot ready for Run ${cycleTag} (reused ${reusedCount}, fetched ${missingLevels.length}).`);
+  const man = await writeModelManifestAndMirror(
+    modelCfg, modelDir, cycleTag, numT, hasPwat, hasCape, hasModelOmega, finalLevelFiles
+  );
+  console.log(`[${modelCfg.id.toUpperCase()}] 8-level snapshot ready for Run ${cycleTag}!`);
+  return man;
 }
 
 async function main() {
@@ -524,42 +729,62 @@ async function main() {
 
   const baseUrl = process.env.PAGES_BASE_URL || '';
   const forceRebuild = process.env.FORCE_REBUILD === 'true';
-  const latestCycleTag = await resolveLatestCycleTag();
-  console.log(`Target GFS Cycle: ${latestCycleTag} (forceRebuild=${forceRebuild})`);
+  const catalogModels = {};
 
-  const cacheState = forceRebuild
-    ? { matchedCycleTag: null, reusedSurface: false, reusedLevelFiles: {}, hasPwat: true, hasCape: true, numT: null }
-    : await stageReusablePagesCache(baseUrl, latestCycleTag, false);
+  for (let mIdx = 0; mIdx < MODELS.length; mIdx++) {
+    const modelCfg = MODELS[mIdx];
+    const modelDir = path.join(ROOT_DATA_DIR, modelCfg.id);
+    await fs.mkdir(modelDir, { recursive: true });
 
-  try {
-    await buildMissingGfsData(latestCycleTag, cacheState);
-  } catch (err) {
-    console.error(`GFS fetch error: ${err.message}`);
-    if (cacheState.reusedSurface && Object.keys(cacheState.reusedLevelFiles).length > 0) {
-      await writeManifest(
-        cacheState.matchedCycleTag || latestCycleTag,
-        cacheState.numT || 336,
-        cacheState.hasPwat,
-        cacheState.hasCape,
-        cacheState.reusedLevelFiles
-      );
-      console.log('Published available cached levels cleanly.');
-      return;
+    const latestCycleTag = await resolveLatestCycleTag(modelCfg);
+    console.log(`\n=== Target ${modelCfg.name} Cycle: ${latestCycleTag} (forceRebuild=${forceRebuild}) ===`);
+
+    const cacheState = forceRebuild
+      ? { matchedCycleTag: null, reusedSurface: false, reusedLevelFiles: {}, hasPwat: true, hasCape: true, hasModelOmega: false, numT: null }
+      : await stageReusableModelCache(baseUrl, modelCfg, modelDir, latestCycleTag, false);
+
+    // Brief pause before starting a second fresh model download so Open-Meteo's rolling 60s window resets cleanly
+    const needsDownload = !cacheState.reusedSurface || LEVELS.some((l) => !cacheState.reusedLevelFiles[l]);
+    if (mIdx > 0 && needsDownload) {
+      console.log('Pausing 18s between models to keep Open-Meteo rolling rate window clear...');
+      await sleep(18000);
     }
-    const fallbackState = await stageReusablePagesCache(baseUrl, latestCycleTag, true);
-    if (fallbackState.reusedSurface && Object.keys(fallbackState.reusedLevelFiles).length > 0) {
-      await writeManifest(
-        fallbackState.matchedCycleTag || latestCycleTag,
-        fallbackState.numT || 336,
-        fallbackState.hasPwat,
-        fallbackState.hasCape,
-        fallbackState.reusedLevelFiles
-      );
-      console.log(`Salvaged previous Pages snapshot (${fallbackState.matchedCycleTag}).`);
-    } else {
-      console.warn('Deploying static web UI without pre-built data/ (client fallback will handle initial load).');
+
+    try {
+      const man = await buildModelSnapshots(modelCfg, modelDir, latestCycleTag, cacheState);
+      catalogModels[modelCfg.id] = {
+        modelId: modelCfg.id,
+        modelName: modelCfg.name,
+        cycleTag: man.cycleTag,
+        hasModelOmega: man.hasModelOmega,
+        manifestPath: `./data/${modelCfg.id}/manifest.json`
+      };
+    } catch (err) {
+      console.error(`[${modelCfg.id.toUpperCase()}] Fresh build error: ${err.message}`);
+      const salvaged = await stageReusableModelCache(baseUrl, modelCfg, modelDir, latestCycleTag, true);
+      if (salvaged.reusedSurface && Object.keys(salvaged.reusedLevelFiles).length > 0) {
+        const man = await writeModelManifestAndMirror(
+          modelCfg, modelDir, salvaged.matchedCycleTag || latestCycleTag, salvaged.numT || 336,
+          salvaged.hasPwat, salvaged.hasCape, salvaged.hasModelOmega, salvaged.reusedLevelFiles
+        );
+        catalogModels[modelCfg.id] = {
+          modelId: modelCfg.id,
+          modelName: modelCfg.name,
+          cycleTag: man.cycleTag,
+          hasModelOmega: man.hasModelOmega,
+          manifestPath: `./data/${modelCfg.id}/manifest.json`
+        };
+        console.log(`[${modelCfg.id.toUpperCase()}] Salvaged previous Pages snapshot (${man.cycleTag}).`);
+      } else {
+        console.warn(`[${modelCfg.id.toUpperCase()}] No static cache salvaged; client live fallback will handle on-demand requests.`);
+      }
     }
   }
+
+  await fs.writeFile(
+    path.join(ROOT_DATA_DIR, 'models.json'),
+    JSON.stringify({ updatedAt: Date.now(), models: catalogModels }, null, 2)
+  );
 }
 
 main().catch((err) => {
