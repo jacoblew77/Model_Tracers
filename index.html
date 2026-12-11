@@ -27,12 +27,13 @@
       <button type="button" id="unitBtn" class="mini-btn" title="Toggle Temperature Units (°F / °C)">°F</button>
     </div>
   </div>
-  <div class="subtitle">GFS Lagrangian air-parcel trajectories &amp; synoptic diagnostics (-7d to +7d).</div>
+  <div class="subtitle">GFS &amp; ECMWF air-parcel trajectories &amp; synoptic diagnostics (-7d to +7d).</div>
 
   <div class="row">
     <label for="modelSelect">Forecast Model</label>
     <select id="modelSelect">
-      <option value="gfs" selected>NOAA GFS (8-Level)</option>
+      <option value="gfs" selected>NOAA GFS (0.25° · 8-Level)</option>
+      <option value="ecmwf">ECMWF IFS (0.25° · 8-Level)</option>
     </select>
   </div>
 
@@ -83,14 +84,14 @@
   </div>
 
   <div class="sec-title">Parcel Tracer</div>
-  <div class="row" style="margin-bottom:0.4rem;">
+  <div class="row" style="margin-bottom:0.38rem;">
     <button type="button" id="resetParcelBtn" class="green-btn" style="flex:1;" disabled title="Place a fresh parcel at the current map center anchored at slider time t">Reset Parcel</button>
     <button type="button" id="btnParcelRing" class="chip layer-on" style="flex:1.08;">
       <span id="lblParcelRing">2D Ring: ON</span>
       <span class="info-icon" tabindex="0" role="button" aria-label="About 2D Parcel Ring" data-tip="2D Deformation Ring: Toggles the 6-point outer fluid ring around the center parcel. Turn OFF to display only the single parcel tracked by the meteogram.">i</span>
     </button>
   </div>
-  <div class="row" style="margin-bottom:0.35rem;">
+  <div class="row" style="margin-bottom:0.32rem;">
     <button type="button" id="btnPaths" class="chip" style="width:100%;">
       <span>Trajectory Paths</span>
       <span class="info-icon" tabindex="0" role="button" aria-label="About Trajectory Paths" data-tip="Trajectory Paths: Draws backward inflow (purple dashed, prior to seed time t₀) and forward transport (orange solid, after t₀) using 2nd-order Petterssen (RK2) advection.">i</span>
@@ -103,12 +104,29 @@
       <span>Experimental Features</span>
       <span class="exp-pill">BETA</span>
     </div>
-    <div class="row" style="margin-bottom:0.4rem;">
-      <button type="button" id="btnVertical3D" class="chip" style="width:100%;">
-        <span id="lblVertical3D">3D Kinematic ω: OFF</span>
-        <span class="info-icon" tabindex="0" role="button" aria-label="About 3D Kinematic Vertical Motion" data-tip="3D Kinematic Vertical Motion (O'Brien 1970): Integrates vertical pressure velocity (ω = dp/dt) from mass continuity of horizontal wind divergence across all 8 levels above the terrain boundary condition, with O'Brien (1970) tropopause mass-balance correction.">i</span>
+
+    <div class="chip-grid" style="margin-bottom:0.42rem;">
+      <button type="button" id="btnVertical3D" class="chip">
+        <span id="lblVertical3D">3D Vertical: OFF</span>
+        <span class="info-icon" tabindex="0" role="button" aria-label="About 3D Vertical Motion" data-tip="3D Vertical Motion: Advects parcels vertically across all 8 pressure levels using the selected grid-scale vertical velocity (ω = dp/dt) source below, with zero dry-isentropic blending.">i</span>
+      </button>
+      <button type="button" id="btnConvection" class="chip">
+        <span id="lblConvection">Convection: OFF</span>
+        <span class="info-icon" tabindex="0" role="button" aria-label="About Sub-Grid Convection" data-tip="Sub-Grid Convective Updrafts: Optional moist buoyant parameterization (forward t > t₀ only). When a parcel below 560 hPa enters rainfall ≥0.35 mm/hr, CAPE ≥140 J/kg, and RH ≥70%, adds rapid updraft ascent to CAPE-scaled anvil outflow (240–340 hPa). Turn OFF for pure grid-scale ω.">i</span>
       </button>
     </div>
+
+    <div class="exp-row">
+      <label for="omegaSourceSelect" class="exp-lbl">
+        <span>ω Source</span>
+        <span class="info-icon" tabindex="0" role="button" aria-label="About Omega Source" data-tip="Vertical Velocity (ω) Source: Switch between explicit NWP model vertical_velocity (converted hydrostatically to Pa/s) and O'Brien (1970) mass-balanced kinematic divergence continuity.">i</span>
+      </label>
+      <select id="omegaSourceSelect">
+        <option value="model" selected>Model Native ω (NWP)</option>
+        <option value="kinematic">Kinematic (O'Brien 1970)</option>
+      </select>
+    </div>
+
     <button type="button" id="toggleMeteoBtn" class="meteo-btn" style="width:100%;" disabled>
       <span id="lblMeteoBtn">📈 Meteogram: OFF</span>
       <span class="info-icon" tabindex="0" role="button" aria-label="About Meteogram" data-tip="Meteogram: Opens a movable, resizable time-series chart along the parcel trajectory showing pressure/terrain cross-section, 0°C freezing level, temperature/dewpoint, moisture, and vertical motion arrows.">i</span>
@@ -156,10 +174,10 @@
       <button type="button" id="playBtn" disabled style="min-width:4.8rem;">▶ Play</button>
       <button type="button" id="nowBtn" disabled title="Jump slider to Present (Now)">Now</button>
       <button type="button" id="seedTimeBtn" disabled title="Jump slider to Parcel Seed Time (t₀)">Seed t₀</button>
-      <span id="timeReadout" class="time-readout">Loading GFS...</span>
+      <span id="timeReadout" class="time-readout">Loading Model...</span>
     </div>
     <div class="badges">
-      <span id="runBadge" class="badge" title="Active GFS cycle">Run: --</span>
+      <span id="runBadge" class="badge" title="Active NWP cycle &amp; vertical levels">Run: --</span>
       <span id="nowBadge" class="badge">Now: +0h</span>
       <span id="seedBadge" class="badge badge-seed">Δt: +0h</span>
     </div>
