@@ -1,18 +1,29 @@
 /**
  * Model Tracers — Multi-Model (NOAA GFS & ECMWF IFS) 8-Level Synoptic & Trajectory Lab,
- * Model Native Omega vs. O'Brien (1970) Kinematic Switcher, Toggleable Convection,
- * 6-Point Toggleable 2D Ring, Up/Down Ascent Arrows, MST Timestamps & Auto GUI Scaling
+ * PWAT Default, 10m Auto-MSLP Overlay, R-Key Cursor Reset, Top-Right Meteogram Resize,
+ * 6-Point 2D Parcel Toggle, Up/Down Ascent Arrows & Auto GUI Scaling
  */
 (function () {
   'use strict';
 
   var Engine = window.TracerEngine;
-  var statusBox = document.getElementById('statusBox');
+  var errorBanner = document.getElementById('errorBanner');
   var timeReadout = document.getElementById('timeReadout');
 
   function log(msg, cls) {
     if (cls === 'log-err') console.warn('[Model Tracers]', msg);
     else console.info('[Model Tracers]', msg);
+  }
+
+  function showError(msg) {
+    if (!errorBanner) return;
+    if (!msg) {
+      errorBanner.textContent = '';
+      errorBanner.classList.remove('visible');
+    } else {
+      errorBanner.textContent = msg;
+      errorBanner.classList.add('visible');
+    }
   }
 
   window.addEventListener('error', function (e) {
@@ -24,12 +35,22 @@
     return (fs && isFinite(fs)) ? fs : 12.5;
   }
 
-  // --- 1. MST (UTC-7) & WEEKDAY TIMESTAMP FORMATTERS ---
+  // --- 1. MST (UTC-7), WEEKDAY & INITIALIZATION TIME FORMATTERS ---
   var WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   var MST_OFFSET_SEC = -7 * 3600;
 
   function pad2(n) { return n < 10 ? ('0' + n) : String(n); }
+
+  function formatInitBanner(cycleTag) {
+    // Converts "2026-12-11T00Z" -> "Initialized 12/11 at 00Z"
+    if (!cycleTag) return 'Initialized --';
+    var m = String(cycleTag).match(/^\d{4}-(\d{2})-(\d{2})T(\d{2})Z$/);
+    if (m) {
+      return 'Initialized ' + parseInt(m[1], 10) + '/' + parseInt(m[2], 10) + ' at ' + m[3] + 'Z';
+    }
+    return 'Initialized ' + cycleTag;
+  }
 
   function formatMstAndUtcFull(unixSec) {
     var dMst = new Date((unixSec + MST_OFFSET_SEC) * 1000);
@@ -154,6 +175,7 @@
   var RAD2DEG = 180 / Math.PI;
 
   var view = { lat: 34.5, lon: -108.0, scale: 9.8 };
+  var lastCursorLL = null;
 
   function mercY(lat) {
     var clamped = Math.max(-84, Math.min(84, lat));
@@ -223,7 +245,7 @@
 
   // --- 4. METEOROLOGICAL COLOR SCALES & STATE DEFAULTS ---
   var useFahrenheit = true;
-  var activeShadedField = 'td';
+  var activeShadedField = 'pwat'; // Default to PWAT
   var showHeightContours = true;
   var showMslpContours = false;
   var showWindBarbs = true;
@@ -232,8 +254,9 @@
 
   var enableVertical3D = false;
   var enableConvection = false;
-  var omegaSourceMode = 'model'; // 'model' (NWP vertical_velocity) or 'kinematic' (O'Brien 1970)
+  var omegaSourceMode = 'model';
   var meteogramOpen = false;
+  var prevSelectedLevel = '700hPa';
 
   var meteoSpanHrs = 48;
   var meteoTrack2Mode = 'thermo';
@@ -390,7 +413,7 @@
 
   function cToDisplay(c) { return useFahrenheit ? (c * 9 / 5 + 32) : c; }
 
-  // --- 5. SIMPLIFIED 6-POINT 2D RING + PARCEL TRAJECTORY STATE ---
+  // --- 5. SIMPLIFIED 6-POINT 2D PARCEL (+50% DEFAULT RADIUS) ---
   var RING_COUNT = 6;
   var windField = null;
   var currentTIdx = 168;
@@ -403,7 +426,7 @@
   var baselineNoConvTraj = null;
   var activeMeteogram = null;
 
-  function defaultCircleRadiusDeg() { return 0.95; }
+  function defaultCircleRadiusDeg() { return 1.45; } // ~50% larger default parcel
 
   function initCircularOffsets(radiusDeg) {
     seedOffsets = [{ dyDeg: 0, dxDeg: 0 }];
@@ -415,7 +438,7 @@
       });
     }
   }
-  initCircularOffsets(0.95);
+  initCircularOffsets(defaultCircleRadiusDeg());
 
   function seedLatLon(idx) {
     var off = seedOffsets[idx];
@@ -481,19 +504,23 @@
     if (meteogramOpen) refreshActiveMeteogram();
   }
 
-  function resetParcelToMapCenter() {
+  function resetParcelAt(targetLat, targetLon) {
     if (!windField) return;
     var rDeg = defaultCircleRadiusDeg();
-    var padLat = Math.max(rDeg * 1.2, windField.dLat * 0.35);
-    var padLon = Math.max(rDeg * 1.5, windField.dLon * 0.35);
+    var padLat = Math.max(rDeg * 1.05, windField.dLat * 0.35);
+    var padLon = Math.max(rDeg * 1.25, windField.dLon * 0.35);
 
-    centerSeed.lat = Math.max(windField.minLat + padLat, Math.min(windField.maxLat - padLat, view.lat));
-    centerSeed.lon = Math.max(windField.minLon + padLon, Math.min(windField.maxLon - padLon, view.lon));
+    centerSeed.lat = Math.max(windField.minLat + padLat, Math.min(windField.maxLat - padLat, targetLat));
+    centerSeed.lon = Math.max(windField.minLon + padLon, Math.min(windField.maxLon - padLon, targetLon));
     anchorTIdx = currentTIdx;
 
     initCircularOffsets(rDeg);
     recomputeAllTrajectories();
     updateTimelineUI(currentTIdx);
+  }
+
+  function resetParcelToMapCenter() {
+    resetParcelAt(view.lat, view.lon);
   }
 
   function renderColorbar() {
@@ -786,7 +813,7 @@
     ctx.closePath();
   }
 
-  // --- 7. MOVABLE & RESIZABLE METEOGRAM WITH UP/DOWN ASCENT ARROWS ---
+  // --- 7. MOVABLE & RESIZABLE METEOGRAM (TOP-RIGHT CORNER + ALL EDGES) ---
   var meteogramPanel = document.getElementById('meteogramPanel');
   var meteoDragBar = document.getElementById('meteoDragBar');
   var meteoModeSelect = document.getElementById('meteoModeSelect');
@@ -849,7 +876,7 @@
   }
 
   meteoDragBar.addEventListener('mousedown', function (e) {
-    if (e.target.closest('button, select, input, .info-icon')) return;
+    if (e.target.closest('button, select, input, .info-icon, .meteo-resize-handle')) return;
     e.preventDefault();
     e.stopPropagation();
     var r = meteogramPanel.getBoundingClientRect();
@@ -871,7 +898,7 @@
       var r = meteogramPanel.getBoundingClientRect();
       meteoWinAction = {
         type: 'resize',
-        dir: handle.getAttribute('data-dir') || 'se',
+        dir: handle.getAttribute('data-dir') || 'ne',
         startX: e.clientX,
         startY: e.clientY,
         left: r.left,
@@ -1115,7 +1142,6 @@
       mCtx.stroke();
     }
 
-    // Column 0°C Freezing Level Curve
     mCtx.beginPath();
     var fzDown = false;
     for (var tfz = tStart; tfz <= tEnd; tfz++) {
@@ -1131,7 +1157,6 @@
     mCtx.stroke();
     mCtx.setLineDash([]);
 
-    // Non-Convective Baseline Curve when Convection is ON
     if (s.pNoConvHpa) {
       mCtx.strokeStyle = 'rgba(203, 213, 225, 0.72)';
       mCtx.lineWidth = 1.8;
@@ -1149,7 +1174,6 @@
       mCtx.setLineDash([]);
     }
 
-    // Active Parcel Pressure Trajectory
     mCtx.lineWidth = 2.8;
     mCtx.strokeStyle = '#facc15';
     mCtx.beginPath();
@@ -1163,7 +1187,6 @@
     }
     mCtx.stroke();
 
-    // Highlight convective segments in orange when active
     if (s.pNoConvHpa) {
       mCtx.strokeStyle = '#fb923c';
       mCtx.lineWidth = 3.4;
@@ -2151,12 +2174,21 @@
         var nW = meteoWinAction.width;
         var nH = meteoWinAction.height;
 
-        if (dir.indexOf('e') >= 0) nW = Math.max(mins.w, meteoWinAction.width + dx);
-        if (dir.indexOf('s') >= 0) nH = Math.max(mins.h, meteoWinAction.height + dy);
+        if (dir.indexOf('e') >= 0) {
+          nW = Math.max(mins.w, meteoWinAction.width + dx);
+        }
+        if (dir.indexOf('s') >= 0) {
+          nH = Math.max(mins.h, meteoWinAction.height + dy);
+        }
         if (dir.indexOf('w') >= 0) {
           var maxLeft = meteoWinAction.left + meteoWinAction.width - mins.w;
           nLeft = Math.max(8, Math.min(maxLeft, meteoWinAction.left + dx));
           nW = meteoWinAction.width + (meteoWinAction.left - nLeft);
+        }
+        if (dir.indexOf('n') >= 0) {
+          var maxTop = meteoWinAction.top + meteoWinAction.height - mins.h;
+          nTop = Math.max(8, Math.min(maxTop, meteoWinAction.top + dy));
+          nH = meteoWinAction.height + (meteoWinAction.top - nTop);
         }
         applyMeteoBounds(nLeft, nTop, nW, nH);
         drawMeteogram();
@@ -2165,6 +2197,7 @@
     }
 
     var ll = unproject(e.clientX, e.clientY);
+    lastCursorLL = ll;
     updateInspector(ll.lat, ll.lon);
 
     if (!dragState) {
@@ -2252,7 +2285,7 @@
   }
   window.addEventListener('resize', resizeCanvas);
 
-  // --- 10. UI CONTROLS, MODEL/OMEGA SWITCHERS & NON-OVERLAPPING TIMELINE ---
+  // --- 10. UI CONTROLS, 10m AUTO-MSLP, R-KEY RESET & TIMELINE ---
   var modelSelect = document.getElementById('modelSelect');
   var levelSelect = document.getElementById('levelSelect');
   var omegaSourceSelect = document.getElementById('omegaSourceSelect');
@@ -2263,6 +2296,8 @@
   var resetParcelBtn = document.getElementById('resetParcelBtn');
   var btnParcelRing = document.getElementById('btnParcelRing');
   var lblParcelRing = document.getElementById('lblParcelRing');
+  var btnPaths = document.getElementById('btnPaths');
+  var lblPaths = document.getElementById('lblPaths');
   var parcelHintEl = document.getElementById('parcelHint');
   var toggleMeteoBtn = document.getElementById('toggleMeteoBtn');
   var lblMeteoBtn = document.getElementById('lblMeteoBtn');
@@ -2270,24 +2305,43 @@
   var lblVertical3D = document.getElementById('lblVertical3D');
   var btnConvection = document.getElementById('btnConvection');
   var lblConvection = document.getElementById('lblConvection');
+  var btnHeight = document.getElementById('btnHeight');
+  var btnMslp = document.getElementById('btnMslp');
+  var btnBarbs = document.getElementById('btnBarbs');
   var runBadge = document.getElementById('runBadge');
   var nowTickEl = document.getElementById('nowTick');
   var seedTickEl = document.getElementById('seedTick');
 
-  function syncParcelRingUI() {
-    lblParcelRing.textContent = '2D Ring: ' + (showParcelRing ? 'ON' : 'OFF');
+  function syncOverlayButtonsUI() {
+    btnHeight.classList.toggle('layer-on', showHeightContours);
+    btnMslp.classList.toggle('layer-on', showMslpContours);
+    btnBarbs.classList.toggle('layer-on', showWindBarbs);
+  }
+
+  function syncParcelControlsUI() {
+    lblParcelRing.textContent = '2D Parcel: ' + (showParcelRing ? 'ON' : 'OFF');
     btnParcelRing.classList.toggle('layer-on', showParcelRing);
+
+    lblPaths.textContent = 'Trajectory Paths: ' + (showPaths ? 'ON' : 'OFF');
+    btnPaths.classList.toggle('layer-on', showPaths);
+
     if (parcelHintEl) {
-      parcelHintEl.textContent = showParcelRing
-        ? 'Drag parcel to move; zoom in & drag any of the 6 rim dots to reshape.'
-        : '2D ring hidden — drag the parcel dot on the map to trace & plot its meteogram.';
+      parcelHintEl.innerHTML = showParcelRing
+        ? 'Drag parcel to move, drag 6 rim dots to reshape, or press <b>R</b> to reset at cursor.'
+        : '2D parcel hidden — drag anchor dot on map, or press <b>R</b> to reset at cursor.';
     }
   }
 
   btnParcelRing.onclick = function () {
     showParcelRing = !showParcelRing;
-    syncParcelRingUI();
+    syncParcelControlsUI();
     recomputeAllTrajectories();
+    drawAll();
+  };
+
+  btnPaths.onclick = function () {
+    showPaths = !showPaths;
+    syncParcelControlsUI();
     drawAll();
   };
 
@@ -2312,7 +2366,7 @@
   };
 
   function syncExperimentalPhysicsUI() {
-    lblVertical3D.textContent = '3D Vertical: ' + (enableVertical3D ? 'ON' : 'OFF');
+    lblVertical3D.textContent = '3D Parcel Trace: ' + (enableVertical3D ? 'ON' : 'OFF');
     btnVertical3D.classList.toggle('layer-on', enableVertical3D);
 
     var convOn = enableConvection && enableVertical3D;
@@ -2394,9 +2448,10 @@
     btn.onclick = function () {
       var fld = btn.getAttribute('data-field');
       if (fld === 'pwat' && windField && !windField.hasPwat) {
-        statusBox.innerHTML = '<span style="color:#fbbf24;">PWAT is unavailable in this snapshot.</span>';
+        showError('PWAT is unavailable in this snapshot.');
         return;
       }
+      showError('');
       if (activeShadedField === fld) {
         activeShadedField = null;
         btn.classList.remove('active');
@@ -2418,19 +2473,23 @@
     if (meteogramOpen) drawMeteogram();
   };
 
-  function bindLayerToggle(id, getter, setter) {
-    var el = document.getElementById(id);
-    el.onclick = function () {
-      var next = !getter();
-      setter(next);
-      el.classList.toggle('layer-on', next);
-      drawAll();
-    };
-  }
-  bindLayerToggle('btnHeight', function () { return showHeightContours; }, function (v) { showHeightContours = v; });
-  bindLayerToggle('btnMslp', function () { return showMslpContours; }, function (v) { showMslpContours = v; });
-  bindLayerToggle('btnBarbs', function () { return showWindBarbs; }, function (v) { showWindBarbs = v; });
-  bindLayerToggle('btnPaths', function () { return showPaths; }, function (v) { showPaths = v; });
+  btnHeight.onclick = function () {
+    showHeightContours = !showHeightContours;
+    syncOverlayButtonsUI();
+    drawAll();
+  };
+
+  btnMslp.onclick = function () {
+    showMslpContours = !showMslpContours;
+    syncOverlayButtonsUI();
+    drawAll();
+  };
+
+  btnBarbs.onclick = function () {
+    showWindBarbs = !showWindBarbs;
+    syncOverlayButtonsUI();
+    drawAll();
+  };
 
   resetParcelBtn.onclick = function () { resetParcelToMapCenter(); };
 
@@ -2464,14 +2523,20 @@
   }
   playBtn.onclick = togglePlayback;
 
+  // Keyboard shortcuts: Space = Play/Pause, Left/Right = ±1h (Shift ±6h), R = Reset Parcel at mouse cursor
   window.addEventListener('keydown', function (e) {
     if (!windField) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
     if (tag === 'select' || tag === 'input' || tag === 'textarea' || (e.target && e.target.closest('.info-icon'))) return;
 
     if (e.code === 'Space') {
       e.preventDefault();
       togglePlayback();
+    } else if (e.key === 'r' || e.key === 'R') {
+      e.preventDefault();
+      if (lastCursorLL) resetParcelAt(lastCursorLL.lat, lastCursorLL.lon);
+      else resetParcelToMapCenter();
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
       var step = e.shiftKey ? 6 : 1;
@@ -2488,10 +2553,11 @@
     var level = levelSelect.value;
     var modelShort = modelId === 'ecmwf' ? 'ECMWF' : 'GFS';
 
+    showError('');
+    runBadge.textContent = 'Loading ' + modelShort + '...';
     if (!windField) {
       timeReadout.textContent = 'Loading ' + modelShort + ' ' + level + '...';
     }
-    statusBox.innerHTML = 'Loading <b>' + modelShort + ' ' + level + '</b> column...';
 
     try {
       var d = await Engine.fetchModelDomain(
@@ -2524,28 +2590,38 @@
       resetParcelBtn.disabled = false;
       toggleMeteoBtn.disabled = false;
 
-      var shortRun = (d.cycleTag || '').slice(5);
-      var nColLvls = (d.column3D && d.column3D.levels) ? d.column3D.levels.length : 8;
-      var activeModelShort = (d.modelId === 'ecmwf') ? 'ECMWF' : 'GFS';
-      runBadge.textContent = activeModelShort + ' ' + (shortRun || '--') + ' (' + nColLvls + 'L)';
+      runBadge.textContent = formatInitBanner(d.cycleTag);
 
       renderColorbar();
       recomputeAllTrajectories();
       updateTimelineUI(currentTIdx);
-
-      statusBox.innerHTML = '<b>' + d.modelName + ' ' + level + '</b> (' + nColLvls +
-        '-level column, ' + (shortRun || d.cycleTag) + ', NWP ω=' + (d.hasModelOmega ? 'Yes' : 'Kinematic') + ').';
     } catch (err) {
       var msg = err && err.message ? err.message : String(err);
       log('Load warning: ' + msg, 'log-err');
-      statusBox.innerHTML = '<span style="color:#f87171;">' + msg + '</span>';
+      runBadge.textContent = 'Data unavailable';
+      showError(msg);
       if (!windField) {
         timeReadout.textContent = modelShort + ' Load Unavailable';
       }
     }
   }
 
-  levelSelect.onchange = function () { loadModel(true); };
+  levelSelect.onchange = function () {
+    var nextLevel = levelSelect.value;
+    // Automatically switch to MSLP overlay on 10 m Surface, and back to Height contours on upper levels
+    if (nextLevel === '10m') {
+      showMslpContours = true;
+      showHeightContours = false;
+      syncOverlayButtonsUI();
+    } else if (prevSelectedLevel === '10m') {
+      showHeightContours = true;
+      showMslpContours = false;
+      syncOverlayButtonsUI();
+    }
+    prevSelectedLevel = nextLevel;
+    loadModel(true);
+  };
+
   modelSelect.onchange = function () { loadModel(true); };
 
   window.ModelTracersApp = {
@@ -2555,7 +2631,8 @@
   // Boot sequence
   resizeCanvas();
   renderColorbar();
-  syncParcelRingUI();
+  syncOverlayButtonsUI();
+  syncParcelControlsUI();
   syncExperimentalPhysicsUI();
   setMeteogramOpen(false);
   Engine.loadNaturalEarthBasemap(log).then(function (compiled) {
