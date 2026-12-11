@@ -43,7 +43,6 @@
   function pad2(n) { return n < 10 ? ('0' + n) : String(n); }
 
   function formatInitBanner(cycleTag) {
-    // Converts "2026-12-11T00Z" -> "Initialized 12/11 at 00Z"
     if (!cycleTag) return 'Initialized --';
     var m = String(cycleTag).match(/^\d{4}-(\d{2})-(\d{2})T(\d{2})Z$/);
     if (m) {
@@ -85,7 +84,7 @@
   var pinnedInfoIcon = null;
 
   function positionInfoTooltip(anchorEl) {
-    if (!anchorEl) return;
+    if (!anchorEl || !infoTooltip) return;
     var text = anchorEl.getAttribute('data-tip');
     if (!text) return;
 
@@ -114,6 +113,7 @@
   }
 
   function hideInfoTooltip() {
+    if (!infoTooltip) return;
     infoTooltip.classList.remove('visible');
     infoTooltip.setAttribute('aria-hidden', 'true');
   }
@@ -245,7 +245,7 @@
 
   // --- 4. METEOROLOGICAL COLOR SCALES & STATE DEFAULTS ---
   var useFahrenheit = true;
-  var activeShadedField = 'pwat'; // Default to PWAT
+  var activeShadedField = 'pwat';
   var showHeightContours = true;
   var showMslpContours = false;
   var showWindBarbs = true;
@@ -426,7 +426,7 @@
   var baselineNoConvTraj = null;
   var activeMeteogram = null;
 
-  function defaultCircleRadiusDeg() { return 1.45; } // ~50% larger default parcel
+  function defaultCircleRadiusDeg() { return 1.45; }
 
   function initCircularOffsets(radiusDeg) {
     seedOffsets = [{ dyDeg: 0, dxDeg: 0 }];
@@ -525,6 +525,7 @@
 
   function renderColorbar() {
     var wrap = document.getElementById('colorbarWrap');
+    if (!wrap) return;
     if (!activeShadedField) {
       wrap.classList.remove('open');
       return;
@@ -931,7 +932,7 @@
   }
 
   function updateMeteoReadout(tIdx) {
-    if (!activeMeteogram || !windField) return;
+    if (!activeMeteogram || !windField || !meteoReadoutEl) return;
     var s = activeMeteogram.series;
     var idx = Math.max(0, Math.min(windField.times.length - 1, tIdx));
     if (activeMeteogram.clipped[idx] || isNaN(s.pHpa[idx])) {
@@ -1085,7 +1086,6 @@
     mCtx.fillRect(padL, y1Top, plotW, h1);
     mCtx.fillRect(padL, y2Top, plotW, h2);
 
-    // --- TRACK 1: PARCEL PRESSURE, 1x SURFACE TERRAIN & 0°C FREEZING LEVEL ---
     var pLevels = h1 >= 105 ? [1000, 850, 700, 500, 350, 250] : [1000, 700, 500, 250];
     var zApprox = { 1000: '0.1 km', 850: '1.5 km', 700: '3.0 km', 500: '5.6 km', 350: '8.1 km', 250: '10.4 km' };
     mCtx.font = 'bold ' + fAxis + 'px sans-serif';
@@ -1221,7 +1221,6 @@
     mCtx.fillStyle = '#cbd5e1';
     mCtx.fillText(l1C, padL + 12 + off1A + off1B, ty1);
 
-    // --- TRACK 2: SELECTED METEOROLOGICAL PLOT ---
     mCtx.save();
     mCtx.beginPath();
     mCtx.rect(padL, y2Top, plotW, h2);
@@ -1465,7 +1464,6 @@
       mCtx.fillText(vC, padL + 12 + ovA + ovB, tyv);
     }
 
-    // --- X-AXIS TIME TICKS (DAY OF WEEK + MST) ---
     var tickStepHrs = tSpan <= 42 ? 6 : (tSpan <= 110 ? 12 : (tSpan <= 200 ? 24 : 48));
     var includeTickHour = tickStepHrs < 24;
     mCtx.font = 'bold ' + fAxis + 'px sans-serif';
@@ -1494,7 +1492,6 @@
       }
     }
 
-    // --- NON-OVERLAPPING NOW & SEED VERTICAL MARKERS ---
     function drawVerticalLine(idx, color, dash, width) {
       if (idx < tStart || idx > tEnd) return;
       var vx = tToX(idx);
@@ -2068,6 +2065,7 @@
   }
 
   function updateInspector(lat, lon) {
+    if (!inspCoords || !inspData) return;
     inspCoords.textContent = 'Lat: ' + lat.toFixed(2) + '°, Lon: ' + lon.toFixed(2) + '°';
     if (!windField) return;
     var uVal = Engine.bicubicField(windField, windField.fields.u, lat, lon, currentTIdx, null, null, false);
@@ -2523,7 +2521,6 @@
   }
   playBtn.onclick = togglePlayback;
 
-  // Keyboard shortcuts: Space = Play/Pause, Left/Right = ±1h (Shift ±6h), R = Reset Parcel at mouse cursor
   window.addEventListener('keydown', function (e) {
     if (!windField) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -2554,8 +2551,8 @@
     var modelShort = modelId === 'ecmwf' ? 'ECMWF' : 'GFS';
 
     showError('');
-    runBadge.textContent = 'Loading ' + modelShort + '...';
-    if (!windField) {
+    if (runBadge) runBadge.textContent = 'Loading ' + modelShort + '...';
+    if (!windField && timeReadout) {
       timeReadout.textContent = 'Loading ' + modelShort + ' ' + level + '...';
     }
 
@@ -2564,7 +2561,7 @@
         { modelId: modelId, level: level, forceRefresh: false },
         log,
         function (done, total) {
-          timeReadout.textContent = 'Loading ' + modelShort + ' (' + done + '/' + total + ')...';
+          if (timeReadout) timeReadout.textContent = 'Loading ' + modelShort + ' (' + done + '/' + total + ')...';
         }
       );
 
@@ -2590,7 +2587,7 @@
       resetParcelBtn.disabled = false;
       toggleMeteoBtn.disabled = false;
 
-      runBadge.textContent = formatInitBanner(d.cycleTag);
+      if (runBadge) runBadge.textContent = formatInitBanner(d.cycleTag);
 
       renderColorbar();
       recomputeAllTrajectories();
@@ -2598,9 +2595,9 @@
     } catch (err) {
       var msg = err && err.message ? err.message : String(err);
       log('Load warning: ' + msg, 'log-err');
-      runBadge.textContent = 'Data unavailable';
+      if (runBadge) runBadge.textContent = 'Data unavailable';
       showError(msg);
-      if (!windField) {
+      if (!windField && timeReadout) {
         timeReadout.textContent = modelShort + ' Load Unavailable';
       }
     }
@@ -2608,7 +2605,6 @@
 
   levelSelect.onchange = function () {
     var nextLevel = levelSelect.value;
-    // Automatically switch to MSLP overlay on 10 m Surface, and back to Height contours on upper levels
     if (nextLevel === '10m') {
       showMslpContours = true;
       showHeightContours = false;
