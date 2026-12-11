@@ -76,30 +76,105 @@ h1 {
 .subtitle {
   font-size: 0.84rem;
   color: #cbd5e1;
-  margin: 0.25rem 0 0.68rem 0;
+  margin: 0.25rem 0 0.65rem 0;
   line-height: 1.35;
 }
 
-.sec-title {
-  font-size: 0.79rem;
+.run-info-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.32rem 0.52rem;
+  margin-bottom: 0.5rem;
+  border-radius: 0.4rem;
+  background: #101c2f;
+  border: 1px solid #263954;
+  font-size: 0.83rem;
+}
+
+.run-info-val {
+  color: #7dd3fc;
+  font-weight: 700;
+}
+
+/* Collapsible Left-Panel Sections */
+.panel-section {
+  border-top: 1px solid #22324a;
+  margin-top: 0.48rem;
+  padding-top: 0.38rem;
+}
+
+.panel-section.exp-section {
+  margin-top: 0.62rem;
+  padding: 0.45rem 0.6rem 0.55rem 0.6rem;
+  border-radius: 0.55rem;
+  background: rgba(15, 24, 42, 0.85);
+  border: 1px dashed #47648f;
+}
+
+.sec-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  padding: 0.16rem 0;
+  font-size: 0.81rem;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.045rem;
   color: #93c5fd;
-  margin: 0.7rem 0 0.4rem 0;
-  border-top: 1px solid #22324a;
-  padding-top: 0.54rem;
+}
+
+.sec-summary::-webkit-details-marker {
+  display: none;
+}
+
+.sec-summary:hover {
+  color: #e0f2fe;
+}
+
+.exp-section .sec-summary {
+  color: #cbd5e1;
+}
+
+.sec-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.sec-arrow {
+  display: inline-block;
+  font-size: 0.9rem;
+  line-height: 1;
+  color: #94a3b8;
+  transition: transform 0.15s ease, color 0.15s ease;
+}
+
+.panel-section[open] > .sec-summary .sec-arrow {
+  transform: rotate(90deg);
+  color: #38bdf8;
+}
+
+.sec-body {
+  padding-top: 0.44rem;
+}
+
+.sub-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #94a3b8;
+  margin-bottom: 0.32rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
 
 .sec-sub {
-  font-size: 0.74rem;
+  font-size: 0.72rem;
   font-weight: 500;
-  text-transform: none;
-  letter-spacing: 0;
-  color: #94a3b8;
+  color: #64748b;
 }
 
 .row {
@@ -224,27 +299,6 @@ button.meteo-btn.active {
   margin-top: 0.12rem;
 }
 
-/* Experimental Features Grouped Box */
-.exp-box {
-  margin-top: 0.68rem;
-  padding: 0.58rem 0.65rem 0.65rem 0.65rem;
-  border-radius: 0.55rem;
-  background: rgba(15, 24, 42, 0.85);
-  border: 1px dashed #47648f;
-}
-
-.exp-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 0.79rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.045rem;
-  color: #cbd5e1;
-  margin-bottom: 0.44rem;
-}
-
 .exp-pill {
   font-size: 0.69rem;
   padding: 0.08rem 0.4rem;
@@ -277,6 +331,24 @@ button.meteo-btn.active {
   padding: 0.3rem 0.48rem;
   font-size: 0.84rem;
   background: #132036;
+}
+
+/* Error-Only Banner (Invisible Unless a Load Error Occurs) */
+.error-banner {
+  display: none;
+  font-size: 0.82rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 0.42rem;
+  background: rgba(127, 29, 29, 0.45);
+  border: 1px solid #f87171;
+  margin-top: 0.55rem;
+  color: #fecaca;
+  line-height: 1.36;
+  user-select: text;
+}
+
+.error-banner.visible {
+  display: block;
 }
 
 /* Informational "i" Badges & Global Popover */
@@ -330,7 +402,7 @@ button.meteo-btn.active {
 
 .colorbar-wrap {
   display: none;
-  margin-top: 0.5rem;
+  margin-top: 0.48rem;
   padding: 0.42rem 0.56rem;
   background: #0f182b;
   border: 1px solid #2d405e;
@@ -364,18 +436,6 @@ button.meteo-btn.active {
   font-weight: 600;
   color: #cbd5e1;
   margin-top: 0.22rem;
-}
-
-.status {
-  font-size: 0.82rem;
-  padding: 0.42rem 0.58rem;
-  border-radius: 0.42rem;
-  background: #132034;
-  border: 1px solid #2f4566;
-  margin-top: 0.56rem;
-  color: #e2e8f0;
-  line-height: 1.36;
-  user-select: text;
 }
 
 .zoom-controls {
@@ -449,6 +509,7 @@ button.meteo-btn.active {
   gap: 0.5rem;
   margin-bottom: 0.45rem;
   padding-bottom: 0.4rem;
+  padding-right: 0.95rem; /* Clear breathing room for the top-right resize grip */
   border-bottom: 1px solid #263a57;
   cursor: move;
   flex-shrink: 0;
@@ -528,14 +589,42 @@ button.meteo-btn.active {
   cursor: crosshair;
 }
 
-/* Meteogram Window Resize Handles */
+/* Meteogram Window Resize Handles (Primary Top-Right Grip + Edges/Bottom Corners) */
 .meteo-resize-handle {
   position: absolute;
   z-index: 20;
 }
 
+.meteo-resize-handle.resize-ne {
+  top: 0;
+  right: 0;
+  width: 18px;
+  height: 18px;
+  cursor: nesw-resize;
+  background: linear-gradient(
+    45deg,
+    transparent 45%,
+    #64748b 48%,
+    transparent 52%,
+    transparent 65%,
+    #94a3b8 68%,
+    transparent 72%,
+    transparent 82%,
+    #e2e8f0 85%
+  );
+  border-top-right-radius: 0.68rem;
+}
+
+.meteo-resize-handle.resize-n {
+  top: -3px;
+  left: 14px;
+  right: 18px;
+  height: 7px;
+  cursor: ns-resize;
+}
+
 .meteo-resize-handle.resize-e {
-  top: 10px;
+  top: 18px;
   right: -3px;
   bottom: 14px;
   width: 8px;
@@ -561,29 +650,17 @@ button.meteo-btn.active {
 .meteo-resize-handle.resize-sw {
   left: -3px;
   bottom: -3px;
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   cursor: nesw-resize;
 }
 
 .meteo-resize-handle.resize-se {
-  right: 0;
-  bottom: 0;
-  width: 16px;
-  height: 16px;
+  right: -3px;
+  bottom: -3px;
+  width: 14px;
+  height: 14px;
   cursor: nwse-resize;
-  background: linear-gradient(
-    135deg,
-    transparent 45%,
-    #64748b 48%,
-    transparent 52%,
-    transparent 65%,
-    #94a3b8 68%,
-    transparent 72%,
-    transparent 82%,
-    #e2e8f0 85%
-  );
-  border-bottom-right-radius: 9px;
 }
 
 /* Bottom Timeline Panel with Non-Overlapping Dual-Track Marker Row */
