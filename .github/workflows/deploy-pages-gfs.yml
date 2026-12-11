@@ -1,15 +1,16 @@
-name: Build GFS Basin Cache & Deploy GitHub Pages
+name: Build GFS & ECMWF Basin Cache & Deploy GitHub Pages
 
 on:
   push:
     branches: [main]
   schedule:
-    # Runs ~4h35m after NOAA GFS 00Z, 06Z, 12Z, and 18Z cycle initializations
+    # GFS 00/06/12/18Z availability (~4h35m lag) + ECMWF IFS 00/06/12/18Z availability (~7h45m lag)
     - cron: '35 4,10,16,22 * * *'
+    - cron: '45 1,7,13,19 * * *'
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: 'Force fresh GFS download from Open-Meteo (ignore existing Pages cache)'
+        description: 'Force fresh GFS + ECMWF download from Open-Meteo (ignore existing Pages cache)'
         required: false
         default: 'false'
         type: choice
@@ -40,7 +41,7 @@ jobs:
         id: pages
         uses: actions/configure-pages@v5
 
-      - name: Build static site & GFS binary snapshots
+      - name: Build static site & GFS + ECMWF binary snapshots
         env:
           PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
           FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
