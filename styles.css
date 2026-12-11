@@ -1,3 +1,12 @@
+:root {
+  /* Automatic resolution-aware root GUI scale: compact ~11.8px on 1080p, ~15–17px on 1440p/4K */
+  --ui-rem: clamp(11.4px, calc(0.36vw + 0.52vh), 16.8px);
+}
+
+html {
+  font-size: var(--ui-rem);
+}
+
 * {
   box-sizing: border-box;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -27,17 +36,17 @@ html, body {
 
 .control-panel {
   position: fixed;
-  top: 12px;
-  left: 12px;
+  top: 0.75rem;
+  left: 0.75rem;
   z-index: 10;
-  width: 364px;
-  max-height: calc(100vh - 24px);
+  width: 23.6rem;
+  max-height: calc(100vh - 1.5rem);
   overflow-y: auto;
-  background: rgba(10, 17, 30, 0.95);
+  background: rgba(10, 17, 30, 0.94);
   border: 1px solid #334b6e;
-  border-radius: 11px;
-  padding: 14px 15px;
-  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.72);
+  border-radius: 0.75rem;
+  padding: 0.85rem 0.92rem;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.72);
 }
 
 .panel-header {
@@ -48,45 +57,45 @@ html, body {
 
 .header-btns {
   display: flex;
-  gap: 5px;
+  gap: 0.35rem;
 }
 
 .mini-btn {
-  padding: 4px 10px;
-  font-size: 12px;
+  padding: 0.24rem 0.6rem;
+  font-size: 0.88rem;
   font-weight: 700;
 }
 
 h1 {
-  font-size: 18px;
+  font-size: 1.22rem;
   margin: 0;
   color: #38bdf8;
-  letter-spacing: 0.25px;
+  letter-spacing: 0.02rem;
 }
 
 .subtitle {
-  font-size: 12px;
+  font-size: 0.85rem;
   color: #cbd5e1;
-  margin: 5px 0 12px 0;
-  line-height: 1.4;
+  margin: 0.28rem 0 0.72rem 0;
+  line-height: 1.36;
 }
 
 .sec-title {
-  font-size: 11.5px;
+  font-size: 0.8rem;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.65px;
+  letter-spacing: 0.045rem;
   color: #93c5fd;
-  margin: 12px 0 7px 0;
+  margin: 0.75rem 0 0.42rem 0;
   border-top: 1px solid #22324a;
-  padding-top: 10px;
+  padding-top: 0.58rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
 
 .sec-sub {
-  font-size: 10.5px;
+  font-size: 0.74rem;
   font-weight: 500;
   text-transform: none;
   letter-spacing: 0;
@@ -95,13 +104,13 @@ h1 {
 
 .row {
   display: flex;
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: 0.45rem;
+  margin-bottom: 0.48rem;
   align-items: center;
 }
 
 .row label {
-  font-size: 12.5px;
+  font-size: 0.9rem;
   font-weight: 500;
   color: #e2e8f0;
   flex: 1;
@@ -111,15 +120,15 @@ select, button {
   background: #17253b;
   color: #f8fafc;
   border: 1px solid #3b5275;
-  border-radius: 6px;
-  padding: 6px 9px;
-  font-size: 12.5px;
+  border-radius: 0.42rem;
+  padding: 0.38rem 0.58rem;
+  font-size: 0.9rem;
   cursor: pointer;
   transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
 }
 
 select {
-  flex: 1.5;
+  flex: 1.42;
 }
 
 button:hover:not(:disabled) {
@@ -137,6 +146,7 @@ button.green-btn {
   border-color: #22c55e;
   font-weight: 700;
   color: #ffffff;
+  padding: 0.46rem 0.58rem;
 }
 
 button.green-btn:hover:not(:disabled) {
@@ -147,24 +157,25 @@ button.meteo-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 0.45rem;
   background: #16243a;
   border-color: #3b557d;
   font-weight: 700;
   color: #e2e8f0;
+  padding: 0.46rem 0.58rem;
 }
 
 button.meteo-btn.active {
   background: #0284c7;
   border-color: #7dd3fc;
   color: #ffffff;
-  box-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.34);
 }
 
 .chip-grid {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 0.36rem;
 }
 
 .chip {
@@ -172,12 +183,12 @@ button.meteo-btn.active {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 0.34rem;
   text-align: center;
-  padding: 6px 9px;
-  font-size: 12px;
+  padding: 0.4rem 0.54rem;
+  font-size: 0.87rem;
   font-weight: 500;
-  border-radius: 6px;
+  border-radius: 0.42rem;
   background: #131f33;
   border: 1px solid #2e4261;
   color: #e2e8f0;
@@ -188,7 +199,7 @@ button.meteo-btn.active {
   border-color: #38bdf8;
   color: #ffffff;
   font-weight: 700;
-  box-shadow: 0 0 9px rgba(56, 189, 248, 0.3);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.28);
 }
 
 .chip.layer-on {
@@ -198,26 +209,18 @@ button.meteo-btn.active {
   font-weight: 700;
 }
 
-.chip.conv-on {
-  background: #9a3412;
-  border-color: #fb923c;
-  color: #fff7ed;
-  font-weight: 700;
-  box-shadow: 0 0 10px rgba(251, 146, 60, 0.35);
-}
-
 .parcel-hint {
-  font-size: 11.3px;
+  font-size: 0.8rem;
   color: #cbd5e1;
-  line-height: 1.38;
-  margin-top: 3px;
+  line-height: 1.35;
+  margin-top: 0.15rem;
 }
 
 /* Experimental Features Grouped Box */
 .exp-box {
-  margin-top: 12px;
-  padding: 10px 11px 11px 11px;
-  border-radius: 8px;
+  margin-top: 0.72rem;
+  padding: 0.62rem 0.68rem 0.68rem 0.68rem;
+  border-radius: 0.55rem;
   background: rgba(15, 24, 42, 0.85);
   border: 1px dashed #47648f;
 }
@@ -226,22 +229,22 @@ button.meteo-btn.active {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11.5px;
+  font-size: 0.8rem;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.6px;
+  letter-spacing: 0.045rem;
   color: #cbd5e1;
-  margin-bottom: 8px;
+  margin-bottom: 0.48rem;
 }
 
 .exp-pill {
-  font-size: 10px;
-  padding: 1.5px 6px;
-  border-radius: 4px;
+  font-size: 0.7rem;
+  padding: 0.08rem 0.4rem;
+  border-radius: 0.28rem;
   background: rgba(56, 189, 248, 0.16);
   border: 1px solid rgba(56, 189, 248, 0.48);
   color: #7dd3fc;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.03rem;
 }
 
 /* Informational "i" Badges & Global Popover */
@@ -249,8 +252,8 @@ button.meteo-btn.active {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 15px;
-  height: 15px;
+  width: 1.05rem;
+  height: 1.05rem;
   border-radius: 50%;
   background: rgba(56, 189, 248, 0.2);
   border: 1px solid rgba(125, 211, 252, 0.65);
@@ -258,7 +261,7 @@ button.meteo-btn.active {
   font-family: Georgia, "Times New Roman", serif;
   font-style: italic;
   font-weight: 700;
-  font-size: 10.5px;
+  font-size: 0.74rem;
   line-height: 1;
   flex-shrink: 0;
   cursor: help;
@@ -277,15 +280,15 @@ button.meteo-btn.active {
   display: none;
   position: fixed;
   z-index: 9999;
-  max-width: 290px;
-  padding: 9px 12px;
-  border-radius: 8px;
+  max-width: 21rem;
+  padding: 0.6rem 0.8rem;
+  border-radius: 0.5rem;
   background: rgba(7, 13, 25, 0.98);
   border: 1px solid #38bdf8;
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.8);
   color: #f1f5f9;
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: 0.88rem;
+  line-height: 1.44;
   pointer-events: none;
 }
 
@@ -295,11 +298,11 @@ button.meteo-btn.active {
 
 .colorbar-wrap {
   display: none;
-  margin-top: 9px;
-  padding: 7px 9px;
+  margin-top: 0.55rem;
+  padding: 0.45rem 0.58rem;
   background: #0f182b;
   border: 1px solid #2d405e;
-  border-radius: 7px;
+  border-radius: 0.45rem;
 }
 
 .colorbar-wrap.open {
@@ -307,56 +310,56 @@ button.meteo-btn.active {
 }
 
 .cb-title {
-  font-size: 11.5px;
+  font-size: 0.82rem;
   color: #e2e8f0;
   font-weight: 700;
-  margin-bottom: 5px;
+  margin-bottom: 0.3rem;
   display: flex;
   justify-content: space-between;
 }
 
 #cbCanvas {
   width: 100%;
-  height: 11px;
-  border-radius: 3px;
+  height: 0.72rem;
+  border-radius: 0.2rem;
   display: block;
 }
 
 .cb-ticks {
   display: flex;
   justify-content: space-between;
-  font-size: 11px;
+  font-size: 0.78rem;
   font-weight: 600;
   color: #cbd5e1;
-  margin-top: 4px;
+  margin-top: 0.24rem;
 }
 
 .status {
-  font-size: 11.8px;
-  padding: 7px 9px;
-  border-radius: 6px;
+  font-size: 0.83rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 0.42rem;
   background: #132034;
   border: 1px solid #2f4566;
-  margin-top: 10px;
+  margin-top: 0.62rem;
   color: #e2e8f0;
-  line-height: 1.4;
+  line-height: 1.38;
   user-select: text;
 }
 
 .zoom-controls {
   position: fixed;
-  top: 12px;
-  right: 12px;
+  top: 0.75rem;
+  right: 0.75rem;
   z-index: 10;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 0.32rem;
 }
 
 .zoom-controls button {
-  width: 36px;
-  height: 36px;
-  font-size: 19px;
+  width: 2.35rem;
+  height: 2.35rem;
+  font-size: 1.25rem;
   font-weight: bold;
   padding: 0;
   background: rgba(11, 18, 33, 0.94);
@@ -364,16 +367,16 @@ button.meteo-btn.active {
 
 .inspector-box {
   position: fixed;
-  top: 12px;
-  right: 56px;
+  top: 0.75rem;
+  right: 3.55rem;
   z-index: 10;
-  min-width: 245px;
-  padding: 9px 12px;
-  border-radius: 8px;
+  min-width: 16.5rem;
+  padding: 0.55rem 0.8rem;
+  border-radius: 0.55rem;
   background: rgba(10, 17, 30, 0.93);
   border: 1px solid #334b6e;
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 0.86rem;
+  line-height: 1.46;
   color: #f1f5f9;
   pointer-events: none;
 }
@@ -381,24 +384,24 @@ button.meteo-btn.active {
 .insp-coords {
   font-weight: 700;
   color: #38bdf8;
-  margin-bottom: 3px;
-  font-size: 12.5px;
+  margin-bottom: 0.15rem;
+  font-size: 0.9rem;
 }
 
 .insp-muted { color: #cbd5e1; }
 
-/* Movable & Resizable Central Parcel Meteogram Window */
+/* Movable & Resizable Meteogram Window */
 .meteogram-panel {
   display: none;
   flex-direction: column;
   position: fixed;
   z-index: 14;
-  min-width: 480px;
-  min-height: 255px;
+  min-width: 31rem;
+  min-height: 16.5rem;
   background: rgba(8, 14, 26, 0.97);
   border: 1.5px solid #476694;
-  border-radius: 11px;
-  padding: 10px 14px 13px 14px;
+  border-radius: 0.75rem;
+  padding: 0.62rem 0.88rem 0.82rem 0.88rem;
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.84);
 }
 
@@ -411,9 +414,9 @@ button.meteo-btn.active {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 7px;
-  padding-bottom: 6px;
+  gap: 0.5rem;
+  margin-bottom: 0.45rem;
+  padding-bottom: 0.4rem;
   border-bottom: 1px solid #263a57;
   cursor: move;
   flex-shrink: 0;
@@ -421,30 +424,30 @@ button.meteo-btn.active {
 
 .meteo-grip {
   color: #94a3b8;
-  font-size: 16px;
+  font-size: 1.1rem;
   line-height: 1;
-  margin-right: 3px;
+  margin-right: 0.2rem;
   cursor: move;
 }
 
 .meteo-left, .meteo-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 0.5rem;
   flex-wrap: wrap;
 }
 
 .meteo-title {
-  font-size: 14px;
+  font-size: 1.0rem;
   font-weight: 700;
   color: #38bdf8;
-  margin-right: 2px;
+  margin-right: 0.15rem;
 }
 
 .meteo-left select {
   flex: 0 1 auto;
-  padding: 5px 9px;
-  font-size: 12.5px;
+  padding: 0.32rem 0.6rem;
+  font-size: 0.88rem;
   font-weight: 600;
   background: #15253d;
   border-color: #476694;
@@ -452,40 +455,24 @@ button.meteo-btn.active {
   cursor: pointer;
 }
 
-.terrain-btn {
-  padding: 4px 9px;
-  font-size: 11.5px;
-  font-weight: 700;
-  border-radius: 5px;
-  background: #17263c;
-  border: 1px solid #476694;
-  color: #e2e8f0;
-}
-
-.terrain-btn.exag-on {
-  background: #362819;
-  border-color: #f59e0b;
-  color: #fde68a;
-}
-
 .meteo-zoom-hint {
-  font-size: 11.5px;
+  font-size: 0.82rem;
   font-weight: 600;
   color: #cbd5e1;
   background: #122036;
   border: 1px solid #2b4162;
-  border-radius: 5px;
-  padding: 4px 8px;
+  border-radius: 0.35rem;
+  padding: 0.26rem 0.55rem;
 }
 
 .meteo-readout {
-  font-size: 12.2px;
+  font-size: 0.87rem;
   color: #f1f5f9;
   background: #0e192d;
   border: 1px solid #263b59;
-  border-radius: 6px;
-  padding: 6px 10px;
-  margin-bottom: 8px;
+  border-radius: 0.4rem;
+  padding: 0.38rem 0.65rem;
+  margin-bottom: 0.48rem;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -494,7 +481,7 @@ button.meteo-btn.active {
 
 .meteo-canvas-wrap {
   flex: 1 1 auto;
-  min-height: 165px;
+  min-height: 10.5rem;
   width: 100%;
   position: relative;
 }
@@ -503,7 +490,7 @@ button.meteo-btn.active {
   width: 100%;
   height: 100%;
   display: block;
-  border-radius: 7px;
+  border-radius: 0.45rem;
   background: #060d1a;
   border: 1px solid #283c59;
   cursor: crosshair;
@@ -550,8 +537,8 @@ button.meteo-btn.active {
 .meteo-resize-handle.resize-se {
   right: 0;
   bottom: 0;
-  width: 17px;
-  height: 17px;
+  width: 16px;
+  height: 16px;
   cursor: nwse-resize;
   background: linear-gradient(
     135deg,
@@ -567,17 +554,18 @@ button.meteo-btn.active {
   border-bottom-right-radius: 9px;
 }
 
+/* Bottom Timeline Panel with Non-Overlapping Dual-Track Marker Row */
 .timeline-panel {
   position: fixed;
-  bottom: 12px;
+  bottom: 0.72rem;
   left: 50%;
   transform: translateX(-50%);
   z-index: 10;
-  width: min(880px, 95vw);
+  width: min(60rem, 95vw);
   background: rgba(10, 17, 30, 0.95);
   border: 1px solid #334b6e;
-  border-radius: 11px;
-  padding: 11px 17px;
+  border-radius: 0.75rem;
+  padding: 0.65rem 1.05rem;
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.7);
 }
 
@@ -586,34 +574,34 @@ button.meteo-btn.active {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 7px;
+  gap: 0.45rem;
+  margin-bottom: 0.35rem;
 }
 
 .time-btns {
   display: flex;
-  gap: 6px;
+  gap: 0.38rem;
   align-items: center;
   flex-wrap: wrap;
 }
 
 .time-readout {
-  font-size: 14.5px;
+  font-size: 0.98rem;
   font-weight: 700;
   color: #38bdf8;
-  margin-left: 6px;
+  margin-left: 0.35rem;
 }
 
 .badges {
   display: flex;
-  gap: 6px;
-  font-size: 12px;
+  gap: 0.38rem;
+  font-size: 0.84rem;
   font-weight: 600;
 }
 
 .badge {
-  padding: 3px 8px;
-  border-radius: 5px;
+  padding: 0.18rem 0.5rem;
+  border-radius: 0.32rem;
   background: #17253b;
   border: 1px solid #3b5275;
 }
@@ -625,41 +613,58 @@ button.meteo-btn.active {
 
 .slider-wrap {
   position: relative;
-  padding-top: 10px;
+  padding-top: 1.05rem;
 }
 
 .tick-marker {
   position: absolute;
   top: 0;
   transform: translateX(-50%);
-  font-size: 10px;
+  font-size: 0.72rem;
   font-weight: 700;
   pointer-events: none;
   white-space: nowrap;
+  padding: 0 0.25rem;
+  border-radius: 0.2rem;
+  transition: left 0.06s linear;
+}
+
+.tick-now {
+  color: #38bdf8;
+}
+
+.tick-seed {
+  color: #4ade80;
+}
+
+.tick-merged {
+  color: #7dd3fc;
+  background: rgba(15, 29, 51, 0.9);
+  border: 1px solid rgba(74, 222, 128, 0.45);
 }
 
 input[type="range"] {
   width: 100%;
   accent-color: #38bdf8;
   cursor: pointer;
-  margin: 3px 0;
+  margin: 0.15rem 0;
 }
 
 .legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
-  font-size: 11.5px;
+  gap: 0.85rem;
+  font-size: 0.8rem;
   color: #cbd5e1;
-  margin-top: 5px;
+  margin-top: 0.28rem;
   align-items: center;
 }
 
 .dot {
-  width: 9px;
-  height: 9px;
+  width: 0.58rem;
+  height: 0.58rem;
   border-radius: 50%;
   display: inline-block;
-  margin-right: 5px;
+  margin-right: 0.3rem;
   vertical-align: middle;
 }
