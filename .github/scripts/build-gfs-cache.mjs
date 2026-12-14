@@ -1,10 +1,9 @@
 /**
- * Scheduled Multi-Model (NOAA GFS + ECMWF IFS) 8-Level Static Binary Builder for GitHub Pages
+ * Scheduled Multi-Model (NOAA GFS -7d..+16d & ECMWF IFS -7d..+15d) 8-Level Static Binary Builder
  * Zero npm dependencies (Node 20/24+).
- * - Extends forecast guidance to full model domains: GFS (-7d to +16d) and ECMWF IFS (-7d to +15d).
  * - Ingests native pressure-level vertical_velocity_*hPa and converts unit-safely to omega (Pa/s).
  * - Incrementally reuses up-to-date model caches per model & per file from deployed GitHub Pages.
- * - Trims trailing null hours on shorter supplementary cycles and synthesizes PWAT/CAPE if omitted.
+ * - Trims any trailing null-padded hours past the valid end of a model cycle.
  */
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -54,7 +53,7 @@ const MODELS = [
     lagSec: 4 * 3600 + 20 * 60,
     cycleIntervalHrs: 6,
     pastDays: 7,
-    forecastDays: 16,
+    forecastDays: 16, // Full GFS 384-hour forecast domain
     mirrorRootData: true
   },
   {
@@ -68,7 +67,7 @@ const MODELS = [
     lagSec: 7 * 3600 + 30 * 60,
     cycleIntervalHrs: 6,
     pastDays: 7,
-    forecastDays: 15,
+    forecastDays: 15, // Full ECMWF IFS 360-hour forecast domain
     mirrorRootData: false
   }
 ];
@@ -135,7 +134,59 @@ function httpGetRaw(urlStr, timeoutMs = 45000, redirectsLeft = 4) {
     );
 
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`)); }); req.on('error', (err) => reject(err)); }); }  function formatCycleTag(unixSec, stepHrs = 6) { const d = new Date(unixSec * 1000); const yyyy = d.getUTCFullYear(); const mm = String(d.getUTCMonth() + 1).padStart(2, '0'); const dd = String(d.getUTCDate()).padStart(2, '0'); const hh = String(Math.floor(d.getUTCHours() / stepHrs) * stepHrs).padStart(2, '0'); return `${yyyy}-${mm}-${dd}T${hh}Z`; }  async function resolveLatestCycleTag(modelCfg) { for (const url of modelCfg.metaUrls) { try { const res = await httpGetRaw(url, 6000); if (res.ok) { const meta = JSON.parse(res.buffer.toString('utf8')); if (typeof meta.last_run_initialisation_time === 'number' && meta.last_run_initialisation_time > 1700000000) { return formatCycleTag(meta.last_run_initialisation_time, modelCfg.cycleIntervalHrs); } } } catch (_) { /* try next */ } } return formatCycleTag(Math.floor(Date.now() / 1000) - modelCfg.lagSec, modelCfg.cycleIntervalHrs); }  async function copyStaticAppFiles() { await fs.mkdir(ROOT_DATA_DIR, { recursive: true }); for (const file of STATIC_WEB_FILES) { await fs.copyFile(path.resolve(file), path.join(SITE_DIR, file)); } await fs.writeFile(path.join(SITE_DIR, '.nojekyll'), ''); }  async function stageReusableModelCache(baseUrl, modelCfg, modelDir, targetCycleTag, allowStaleFallback = false) { const emptyState = { matchedCycleTag: null, reusedSurface: false, reusedLevelFiles: {}, hasPwat: true, hasCape: true, hasModelOmega: false, numT: null }; if (!baseUrl) return emptyState; const cleanBase = baseUrl.replace(/\/+$/, '');  const candidatePaths = [`${cleanBase}/data/${modelCfg.id}`]; if (modelCfg.id === 'gfs') candidatePaths.push(`${cleanBase}/data`);
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', (err) => reject(err));
+  });
+}
+
+function formatCycleTag(unixSec, stepHrs = 6) {
+  const d = new Date(unixSec * 1000);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const hh = String(Math.floor(d.getUTCHours() / stepHrs) * stepHrs).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}T${hh}Z`;
+}
+
+async function resolveLatestCycleTag(modelCfg) {
+  for (const url of modelCfg.metaUrls) {
+    try {
+      const res = await httpGetRaw(url, 6000);
+      if (res.ok) {
+        const meta = JSON.parse(res.buffer.toString('utf8'));
+        if (typeof meta.last_run_initialisation_time === 'number' && meta.last_run_initialisation_time > 1700000000) {
+          return formatCycleTag(meta.last_run_initialisation_time, modelCfg.cycleIntervalHrs);
+        }
+      }
+    } catch (_) { /* try next */ }
+  }
+  return formatCycleTag(Math.floor(Date.now() / 1000) - modelCfg.lagSec, modelCfg.cycleIntervalHrs);
+}
+
+async function copyStaticAppFiles() {
+  await fs.mkdir(ROOT_DATA_DIR, { recursive: true });
+  for (const file of STATIC_WEB_FILES) {
+    await fs.copyFile(path.resolve(file), path.join(SITE_DIR, file));
+  }
+  await fs.writeFile(path.join(SITE_DIR, '.nojekyll'), '');
+}
+
+async function stageReusableModelCache(baseUrl, modelCfg, modelDir, targetCycleTag, allowStaleFallback = false) {
+  const emptyState = {
+    matchedCycleTag: null,
+    reusedSurface: false,
+    reusedLevelFiles: {},
+    hasPwat: true,
+    hasCape: true,
+    hasModelOmega: false,
+    numT: null
+  };
+  if (!baseUrl) return emptyState;
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+
+  const candidatePaths = [`${cleanBase}/data/${modelCfg.id}`];
+  if (modelCfg.id === 'gfs') candidatePaths.push(`${cleanBase}/data`);
 
   for (const remoteDir of candidatePaths) {
     try {
@@ -146,13 +197,19 @@ function httpGetRaw(urlStr, timeoutMs = 45000, redirectsLeft = 4) {
       if (manifest.format !== 'MTR2' || manifest.nLat !== BASIN.nLat || manifest.nLon !== BASIN.nLon) continue;
       if (manifest.modelId && manifest.modelId !== modelCfg.id) continue;
 
-      if (!allowStaleFallback) {
-        if (manifest.cycleTag !== targetCycleTag) {
-          console.log(`[${modelCfg.id.toUpperCase()}] Live Pages cache is${manifest.cycleTag}; newer run ${targetCycleTag} available.`); return emptyState; } if (manifest.pastDays !== modelCfg.pastDays \vert{}\vert{} manifest.forecastDays !== modelCfg.forecastDays) { console.log( `[${modelCfg.id.toUpperCase()}] Forecast horizon changed ` +
-            `(${manifest.pastDays \vert{}\vert{} 7}d/${manifest.forecastDays || 7}d -> ${modelCfg.pastDays}d/${modelCfg.forecastDays}d); rebuilding snapshots.`
-          );
-          return emptyState;
-        }
+      if (!allowStaleFallback && manifest.cycleTag !== targetCycleTag) {
+        console.log(`[${modelCfg.id.toUpperCase()}] Live Pages cache is ${manifest.cycleTag}; newer run ${targetCycleTag} available.`);
+        return emptyState;
+      }
+
+      // Require matching extended forecastDays/pastDays horizon unless salvaging on error fallback
+      if (!allowStaleFallback &&
+          (manifest.forecastDays !== modelCfg.forecastDays || manifest.pastDays !== modelCfg.pastDays)) {
+        console.log(
+          `[${modelCfg.id.toUpperCase()}] Live Pages horizon (${manifest.pastDays || 7}d/${manifest.forecastDays || 7}d) ` +
+          `differs from target (${modelCfg.pastDays}d/${modelCfg.forecastDays}d); rebuilding extended horizon.`
+        );
+        return emptyState;
       }
 
       const canReuseLevels = Boolean(manifest.hasModelOmega) || allowStaleFallback;
@@ -172,7 +229,9 @@ function httpGetRaw(urlStr, timeoutMs = 45000, redirectsLeft = 4) {
         for (const lvl of LEVELS) {
           const fname = srcLevels[lvl];
           if (!fname) continue;
-          const fRes = await httpGetRaw(`${remoteDir}/${fname}?t=${Date.now()}`, 25000); if (fRes.ok && fRes.buffer.byteLength >= 1024) { const outName = `level-${lvl}.bin`;
+          const fRes = await httpGetRaw(`${remoteDir}/${fname}?t=${Date.now()}`, 25000);
+          if (fRes.ok && fRes.buffer.byteLength >= 1024) {
+            const outName = `level-${lvl}.bin`;
             await fs.writeFile(path.join(modelDir, outName), fRes.buffer);
             reusedLevelFiles[lvl] = outName;
           }
@@ -202,13 +261,13 @@ async function fetchBatchWithCiRetry(url, modelId, batchIdx, totalBatches) {
         const waitMs = (!Number.isNaN(retryHdr) && retryHdr > 0)
           ? Math.min(120000, retryHdr * 1000 + 2500)
           : 65000;
-        console.log(`[${modelId.toUpperCase()}] Batch${batchIdx + 1}/${totalBatches} hit 429; waiting${(waitMs / 1000).toFixed(0)}s...`);
+        console.log(`[${modelId.toUpperCase()}] Batch ${batchIdx + 1}/${totalBatches} hit 429; waiting ${(waitMs / 1000).toFixed(0)}s...`);
         await sleep(waitMs);
         continue;
       }
       if (!res.ok) {
         const txt = res.buffer.toString('utf8').slice(0, 160);
-        const err = new Error(`HTTP ${res.status}:${txt}`);
+        const err = new Error(`HTTP ${res.status}: ${txt}`);
         err.status = res.status;
         throw err;
       }
@@ -216,7 +275,7 @@ async function fetchBatchWithCiRetry(url, modelId, batchIdx, totalBatches) {
     } catch (err) {
       if (err.status === 400) throw err;
       if (attempt === 4) throw err;
-      console.log(`[${modelId.toUpperCase()}] Batch${batchIdx + 1} error (${err.message}), retry${attempt + 1}/4...`);
+      console.log(`[${modelId.toUpperCase()}] Batch ${batchIdx + 1} error (${err.message}), retry ${attempt + 1}/4...`);
       await sleep(5000 * (attempt + 1));
     }
   }
@@ -237,24 +296,21 @@ function safeVal(arr, t, fallback) {
   return fallback;
 }
 
-/**
- * Finds the last timestamp index with valid forecast data (trims trailing all-null hours
- * if a supplementary run ends earlier than the requested forecastDays).
- */
-function resolveValidTimeLength(sampleHourly) {
-  const rawTimes = sampleHourly.time || [];
-  const checkArr =
-    sampleHourly.wind_speed_500hPa ||
-    sampleHourly.geopotential_height_500hPa ||
-    sampleHourly.pressure_msl ||
-    sampleHourly.wind_speed_10m;
-  if (!checkArr || !rawTimes.length) return rawTimes.length;
-  for (let t = rawTimes.length - 1; t >= 0; t--) {
-    if (checkArr[t] !== null && checkArr[t] !== undefined && !Number.isNaN(checkArr[t])) {
-      return t + 1;
+function findValidTimeCount(sampleHourly, rawLen) {
+  const probeKeys = ['wind_speed_500hPa', 'wind_speed_700hPa', 'wind_speed_10m', 'pressure_msl'];
+  let refArr = null;
+  for (const k of probeKeys) {
+    if (Array.isArray(sampleHourly[k])) {
+      refArr = sampleHourly[k];
+      break;
     }
   }
-  return rawTimes.length;
+  if (!refArr) return rawLen;
+  let lastValid = rawLen - 1;
+  while (lastValid > 24 && (refArr[lastValid] === null || refArr[lastValid] === undefined || Number.isNaN(refArr[lastValid]))) {
+    lastValid--;
+  }
+  return lastValid + 1;
 }
 
 function convertApiVerticalVelocityToOmegaPaS(rawVal, unitStr, pHpa, tempC) {
@@ -331,9 +387,9 @@ async function writeModelManifestAndMirror(modelCfg, modelDir, cycleTag, numT, h
     generatedAt: Date.now(),
     nLat: BASIN.nLat,
     nLon: BASIN.nLon,
+    numT,
     pastDays: modelCfg.pastDays,
     forecastDays: modelCfg.forecastDays,
-    numT,
     hasPwat,
     hasCape,
     hasModelOmega,
@@ -356,11 +412,12 @@ async function writeModelManifestAndMirror(modelCfg, modelDir, cycleTag, numT, h
 
 async function filterSupportedVariables(modelCfg, candidateVars) {
   const testUrl =
-    `${modelCfg.endpoint}?latitude=35.2&longitude=-111.6` + `&hourly=${candidateVars.join(',')}&wind_speed_unit=ms&timeformat=unixtime&forecast_days=1&timezone=GMT`;
+    `${modelCfg.endpoint}?latitude=35.2&longitude=-111.6` +
+    `&hourly=${candidateVars.join(',')}&wind_speed_unit=ms&timeformat=unixtime&forecast_days=1&timezone=GMT`;
   const probe = await httpGetRaw(testUrl, 12000);
   if (probe.ok) return candidateVars;
 
-  console.log(`[${modelCfg.id.toUpperCase()}] Probe returned HTTP${probe.status}; filtering optional variables...`);
+  console.log(`[${modelCfg.id.toUpperCase()}] Probe returned HTTP ${probe.status}; filtering optional variables...`);
   const optionalPatterns = [
     /^total_column_integrated_water_vapour$/,
     /^cape$/,
@@ -371,7 +428,8 @@ async function filterSupportedVariables(modelCfg, candidateVars) {
     const nextTry = filtered.filter((v) => !pat.test(v));
     if (nextTry.length === filtered.length) continue;
     const retryRes = await httpGetRaw(
-      `${modelCfg.endpoint}?latitude=35.2&longitude=-111.6` + `&hourly=${nextTry.join(',')}&wind_speed_unit=ms&timeformat=unixtime&forecast_days=1&timezone=GMT`,
+      `${modelCfg.endpoint}?latitude=35.2&longitude=-111.6` +
+      `&hourly=${nextTry.join(',')}&wind_speed_unit=ms&timeformat=unixtime&forecast_days=1&timezone=GMT`,
       12000
     );
     filtered = nextTry;
@@ -385,15 +443,76 @@ async function buildModelSnapshots(modelCfg, modelDir, cycleTag, cacheState) {
   const missingLevels = LEVELS.filter((lvl) => !cacheState.reusedLevelFiles[lvl]);
 
   if (!needSurface && missingLevels.length === 0) {
+    const fallbackNumT = (modelCfg.pastDays + modelCfg.forecastDays) * 24;
     const man = await writeModelManifestAndMirror(
-      modelCfg, modelDir, cycleTag, cacheState.numT || (modelCfg.pastDays + modelCfg.forecastDays) * 24,
+      modelCfg, modelDir, cycleTag, cacheState.numT || fallbackNumT,
       cacheState.hasPwat, cacheState.hasCape, cacheState.hasModelOmega, cacheState.reusedLevelFiles
     );
-    console.log(`[${modelCfg.id.toUpperCase()}] All${LEVELS.length} levels + surface.bin reused from Pages cache (${cycleTag}) in <2s.`); return man; }  const dLat = (BASIN.maxLat - BASIN.minLat) / (BASIN.nLat - 1); const dLon = (BASIN.maxLon - BASIN.minLon) / (BASIN.nLon - 1);  const reqLats = []; const reqLons = []; for (let r = 0; r < BASIN.nLat; r++) { const lat = (BASIN.minLat + r * dLat).toFixed(2); for (let c = 0; c < BASIN.nLon; c++) { reqLats.push(lat); reqLons.push((BASIN.minLon + c * dLon).toFixed(2)); } }  const varSet = new Set(); if (needSurface) { varSet.add('pressure_msl'); varSet.add('precipitation'); varSet.add('total_column_integrated_water_vapour'); varSet.add('cape'); } for (const lvl of missingLevels) { if (lvl === '10m') { varSet.add('wind_speed_10m'); varSet.add('wind_direction_10m'); varSet.add('temperature_2m'); varSet.add('relative_humidity_2m'); varSet.add('dew_point_2m'); varSet.add('geopotential_height_500hPa'); } else { varSet.add(`wind_speed_${lvl}`);
-      varSet.add(`wind_direction_${lvl}`); varSet.add(`geopotential_height_${lvl}`);
-      varSet.add(`temperature_${lvl}`); varSet.add(`relative_humidity_${lvl}`);
-      varSet.add(`vertical_velocity_${lvl}`); } }  const varList = await filterSupportedVariables(modelCfg, Array.from(varSet)); const BATCH_SIZE = 44; // 14 batches for 609 nodes const daysFactor = Math.max(1, (modelCfg.pastDays + modelCfg.forecastDays) / 14); const weightPerBatch = BATCH_SIZE * Math.max(1, varList.length / 10) * daysFactor; const staggerMs = Math.max(8000, Math.ceil((weightPerBatch / 440) * 60000));  const urls = []; for (let k = 0; k < reqLats.length; k += BATCH_SIZE) { const bLat = reqLats.slice(k, k + BATCH_SIZE).join(','); const bLon = reqLons.slice(k, k + BATCH_SIZE).join(','); urls.push( `${modelCfg.endpoint}?latitude=${bLat}&longitude=${bLon}` +
-      `&hourly=${varList.join(',')}&wind_speed_unit=ms&timeformat=unixtime` + `&past_days=${modelCfg.pastDays}&forecast_days=${modelCfg.forecastDays}&timezone=GMT` ); }  const reusedCount = LEVELS.length - missingLevels.length; console.log( `[${modelCfg.id.toUpperCase()}] Run ${cycleTag} (-${modelCfg.pastDays}d to +${modelCfg.forecastDays}d): ` + `Reusing ${reusedCount} level(s), surface=${cacheState.reusedSurface}; ` + `fetching [${missingLevels.join(', ')}] (${varList.length} vars,${(staggerMs / 1000).toFixed(1)}s pacing)...`
+    console.log(`[${modelCfg.id.toUpperCase()}] All ${LEVELS.length} levels + surface.bin reused from Pages cache (${cycleTag}) in <2s.`);
+    return man;
+  }
+
+  const dLat = (BASIN.maxLat - BASIN.minLat) / (BASIN.nLat - 1);
+  const dLon = (BASIN.maxLon - BASIN.minLon) / (BASIN.nLon - 1);
+
+  const reqLats = [];
+  const reqLons = [];
+  for (let r = 0; r < BASIN.nLat; r++) {
+    const lat = (BASIN.minLat + r * dLat).toFixed(2);
+    for (let c = 0; c < BASIN.nLon; c++) {
+      reqLats.push(lat);
+      reqLons.push((BASIN.minLon + c * dLon).toFixed(2));
+    }
+  }
+
+  const varSet = new Set();
+  if (needSurface) {
+    varSet.add('pressure_msl');
+    varSet.add('precipitation');
+    varSet.add('total_column_integrated_water_vapour');
+    varSet.add('cape');
+  }
+  for (const lvl of missingLevels) {
+    if (lvl === '10m') {
+      varSet.add('wind_speed_10m');
+      varSet.add('wind_direction_10m');
+      varSet.add('temperature_2m');
+      varSet.add('relative_humidity_2m');
+      varSet.add('dew_point_2m');
+      varSet.add('geopotential_height_500hPa');
+    } else {
+      varSet.add(`wind_speed_${lvl}`);
+      varSet.add(`wind_direction_${lvl}`);
+      varSet.add(`geopotential_height_${lvl}`);
+      varSet.add(`temperature_${lvl}`);
+      varSet.add(`relative_humidity_${lvl}`);
+      varSet.add(`vertical_velocity_${lvl}`);
+    }
+  }
+
+  const varList = await filterSupportedVariables(modelCfg, Array.from(varSet));
+  const BATCH_SIZE = 44; // 14 batches for 609 nodes
+  const totalDays = modelCfg.pastDays + modelCfg.forecastDays;
+  // Account for Open-Meteo's days/14 weight multiplier so batches stay below 600 weighted calls/min
+  const weightPerBatch = BATCH_SIZE * Math.max(1, varList.length / 10) * Math.max(1, totalDays / 14);
+  const staggerMs = Math.max(7500, Math.ceil((weightPerBatch / 440) * 60000));
+
+  const urls = [];
+  for (let k = 0; k < reqLats.length; k += BATCH_SIZE) {
+    const bLat = reqLats.slice(k, k + BATCH_SIZE).join(',');
+    const bLon = reqLons.slice(k, k + BATCH_SIZE).join(',');
+    urls.push(
+      `${modelCfg.endpoint}?latitude=${bLat}&longitude=${bLon}` +
+      `&hourly=${varList.join(',')}&wind_speed_unit=ms&timeformat=unixtime` +
+      `&past_days=${modelCfg.pastDays}&forecast_days=${modelCfg.forecastDays}&timezone=GMT`
+    );
+  }
+
+  const reusedCount = LEVELS.length - missingLevels.length;
+  console.log(
+    `[${modelCfg.id.toUpperCase()}] Run ${cycleTag} (-${modelCfg.pastDays}d..+${modelCfg.forecastDays}d): ` +
+    `Reusing ${reusedCount} level(s), surface=${cacheState.reusedSurface}; ` +
+    `fetching [${missingLevels.join(', ')}] (${varList.length} vars, ${(staggerMs / 1000).toFixed(1)}s pacing)...`
   );
 
   const flatResults = [];
@@ -406,8 +525,16 @@ async function buildModelSnapshots(modelCfg, modelDir, cycleTag, cacheState) {
   }
 
   if (flatResults.length !== BASIN.nLat * BASIN.nLon) {
-    throw new Error(`Node count mismatch: expected ${BASIN.nLat * BASIN.nLon}, got ${flatResults.length}`); }  const sampleUnits = flatResults[0].hourly_units \vert{}\vert{} {}; const validNumT = resolveValidTimeLength(flatResults[0].hourly); const times = flatResults[0].hourly.time.slice(0, validNumT); const numT = times.length; const numPts = flatResults.length; const totalLen = numPts * numT; const deg2rad = Math.PI / 180;  if (validNumT < flatResults[0].hourly.time.length) { console.log(`  [${modelCfg.id.toUpperCase()}] Trimmed trailing null hours: ${flatResults[0].hourly.time.length} ->${numT} valid hours.`);
+    throw new Error(`Node count mismatch: expected ${BASIN.nLat * BASIN.nLon}, got ${flatResults.length}`);
   }
+
+  const sampleUnits = flatResults[0].hourly_units || {};
+  const rawTimes = flatResults[0].hourly.time;
+  const numT = findValidTimeCount(flatResults[0].hourly, rawTimes.length);
+  const times = rawTimes.slice(0, numT);
+  const numPts = flatResults.length;
+  const totalLen = numPts * numT;
+  const deg2rad = Math.PI / 180;
 
   let hasModelOmega = cacheState.hasModelOmega;
   if (varList.some((v) => v.startsWith('vertical_velocity_'))) {
@@ -443,9 +570,12 @@ async function buildModelSnapshots(modelCfg, modelDir, cycleTag, cacheState) {
     const isSfc = level === '10m';
     const ghLevel = isSfc ? '500hPa' : level;
     const pHpa = LEVEL_PRESSURE_HPA[level] || 700;
-    const spdKey = `wind_speed_${level}`; const dirKey = `wind_direction_${level}`;
-    const ghKey = `geopotential_height_${ghLevel}`; const tempKey = isSfc ? 'temperature_2m' : `temperature_${level}`;
-    const rKey = isSfc ? 'relative_humidity_2m' : `relative_humidity_${level}`; const vvKey = isSfc ? null : `vertical_velocity_${level}`;
+    const spdKey = `wind_speed_${level}`;
+    const dirKey = `wind_direction_${level}`;
+    const ghKey = `geopotential_height_${ghLevel}`;
+    const tempKey = isSfc ? 'temperature_2m' : `temperature_${level}`;
+    const rKey = isSfc ? 'relative_humidity_2m' : `relative_humidity_${level}`;
+    const vvKey = isSfc ? null : `vertical_velocity_${level}`;
     const vvUnit = vvKey ? (sampleUnits[vvKey] || 'm/s') : 'm/s';
 
     const u = new Float32Array(totalLen);
@@ -498,7 +628,30 @@ async function buildModelSnapshots(modelCfg, modelDir, cycleTag, cacheState) {
     inMemoryTdByLvl[level] = td;
     inMemoryTempByLvl[level] = temp;
 
-    const fname = `level-${level}.bin`; const fieldDefs = [ { key: 'u', scale: 100, offset: 0 }, { key: 'v', scale: 100, offset: 0 }, { key: 'gh', scale: 10, offset: 0 }, { key: 'temp', scale: 100, offset: 0 }, { key: 'td', scale: 100, offset: 0 }, { key: 'rh', scale: 100, offset: 0 } ]; const arraysToPack = [u, v, gh, temp, td, rh];  if (!isSfc && hasModelOmega) { fieldDefs.push({ key: 'omega', scale: 1000, offset: 0 }); arraysToPack.push(omega); }  const lvlBuf = packMtr2Binary( { ...commonHeader, kind: 'level', level, ghLevel }, fieldDefs, arraysToPack ); await fs.writeFile(path.join(modelDir, fname), lvlBuf); finalLevelFiles[level] = fname; console.log(`  [${modelCfg.id.toUpperCase()}] Packed ${fname} (${(lvlBuf.byteLength / 1024).toFixed(0)} KB, ${numT}h, modelOmega=${!isSfc && hasModelOmega})`);
+    const fname = `level-${level}.bin`;
+    const fieldDefs = [
+      { key: 'u', scale: 100, offset: 0 },
+      { key: 'v', scale: 100, offset: 0 },
+      { key: 'gh', scale: 10, offset: 0 },
+      { key: 'temp', scale: 100, offset: 0 },
+      { key: 'td', scale: 100, offset: 0 },
+      { key: 'rh', scale: 100, offset: 0 }
+    ];
+    const arraysToPack = [u, v, gh, temp, td, rh];
+
+    if (!isSfc && hasModelOmega) {
+      fieldDefs.push({ key: 'omega', scale: 1000, offset: 0 });
+      arraysToPack.push(omega);
+    }
+
+    const lvlBuf = packMtr2Binary(
+      { ...commonHeader, kind: 'level', level, ghLevel },
+      fieldDefs,
+      arraysToPack
+    );
+    await fs.writeFile(path.join(modelDir, fname), lvlBuf);
+    finalLevelFiles[level] = fname;
+    console.log(`  [${modelCfg.id.toUpperCase()}] Packed ${fname} (${(lvlBuf.byteLength / 1024).toFixed(0)} KB, ${numT}h, modelOmega=${!isSfc && hasModelOmega})`);
   }
 
   let hasPwat = cacheState.hasPwat;
@@ -576,4 +729,85 @@ async function buildModelSnapshots(modelCfg, modelDir, cycleTag, cacheState) {
       [mslp, prcp, pwat, cape]
     );
     await fs.writeFile(path.join(modelDir, 'surface.bin'), surfaceBuf);
-    console.log(`  [${modelCfg.id.toUpperCase()}] Packed surface.bin (${(surfaceBuf.byteLength / 1024).toFixed(0)} KB,
+    console.log(`  [${modelCfg.id.toUpperCase()}] Packed surface.bin (${(surfaceBuf.byteLength / 1024).toFixed(0)} KB, ${numT}h, pwat=${hasPwat}, cape=${hasCape})`);
+  }
+
+  const man = await writeModelManifestAndMirror(
+    modelCfg, modelDir, cycleTag, numT, hasPwat, hasCape, hasModelOmega, finalLevelFiles
+  );
+  console.log(`[${modelCfg.id.toUpperCase()}] 8-level extended snapshot ready for Run ${cycleTag} (${numT} hourly steps)!`);
+  return man;
+}
+
+async function main() {
+  await copyStaticAppFiles();
+
+  const baseUrl = process.env.PAGES_BASE_URL || '';
+  const forceRebuild = process.env.FORCE_REBUILD === 'true';
+  const catalogModels = {};
+
+  for (let mIdx = 0; mIdx < MODELS.length; mIdx++) {
+    const modelCfg = MODELS[mIdx];
+    const modelDir = path.join(ROOT_DATA_DIR, modelCfg.id);
+    await fs.mkdir(modelDir, { recursive: true });
+
+    const latestCycleTag = await resolveLatestCycleTag(modelCfg);
+    console.log(`\n=== Target ${modelCfg.name} Cycle: ${latestCycleTag} (-${modelCfg.pastDays}d..+${modelCfg.forecastDays}d, forceRebuild=${forceRebuild}) ===`);
+
+    const cacheState = forceRebuild
+      ? { matchedCycleTag: null, reusedSurface: false, reusedLevelFiles: {}, hasPwat: true, hasCape: true, hasModelOmega: false, numT: null }
+      : await stageReusableModelCache(baseUrl, modelCfg, modelDir, latestCycleTag, false);
+
+    const needsDownload = !cacheState.reusedSurface || LEVELS.some((l) => !cacheState.reusedLevelFiles[l]);
+    if (mIdx > 0 && needsDownload) {
+      console.log('Pausing 20s between models to keep Open-Meteo rolling rate window clear...');
+      await sleep(20000);
+    }
+
+    try {
+      const man = await buildModelSnapshots(modelCfg, modelDir, latestCycleTag, cacheState);
+      catalogModels[modelCfg.id] = {
+        modelId: modelCfg.id,
+        modelName: modelCfg.name,
+        cycleTag: man.cycleTag,
+        pastDays: man.pastDays,
+        forecastDays: man.forecastDays,
+        numT: man.numT,
+        hasModelOmega: man.hasModelOmega,
+        manifestPath: `./data/${modelCfg.id}/manifest.json`
+      };
+    } catch (err) {
+      console.error(`[${modelCfg.id.toUpperCase()}] Fresh build error: ${err.message}`);
+      const salvaged = await stageReusableModelCache(baseUrl, modelCfg, modelDir, latestCycleTag, true);
+      if (salvaged.reusedSurface && Object.keys(salvaged.reusedLevelFiles).length > 0) {
+        const man = await writeModelManifestAndMirror(
+          modelCfg, modelDir, salvaged.matchedCycleTag || latestCycleTag, salvaged.numT || 336,
+          salvaged.hasPwat, salvaged.hasCape, salvaged.hasModelOmega, salvaged.reusedLevelFiles
+        );
+        catalogModels[modelCfg.id] = {
+          modelId: modelCfg.id,
+          modelName: modelCfg.name,
+          cycleTag: man.cycleTag,
+          pastDays: man.pastDays,
+          forecastDays: man.forecastDays,
+          numT: man.numT,
+          hasModelOmega: man.hasModelOmega,
+          manifestPath: `./data/${modelCfg.id}/manifest.json`
+        };
+        console.log(`[${modelCfg.id.toUpperCase()}] Salvaged previous Pages snapshot (${man.cycleTag}).`);
+      } else {
+        console.warn(`[${modelCfg.id.toUpperCase()}] No static cache salvaged; client live fallback will handle on-demand requests.`);
+      }
+    }
+  }
+
+  await fs.writeFile(
+    path.join(ROOT_DATA_DIR, 'models.json'),
+    JSON.stringify({ updatedAt: Date.now(), models: catalogModels }, null, 2)
+  );
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
