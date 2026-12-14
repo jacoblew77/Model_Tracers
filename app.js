@@ -1,5 +1,5 @@
 /**
- * Model Tracers — Multi-Model (NOAA GFS & ECMWF IFS) 8-Level Synoptic & Trajectory Lab,
+ * Model Tracers — Multi-Model (NOAA GFS -7d..+16d & ECMWF IFS -7d..+15d) Synoptic & Trajectory Lab,
  * PWAT Default, 10m Auto-MSLP Overlay, R-Key Cursor Reset, Top-Right Meteogram Resize,
  * 6-Point 2D Parcel Toggle, Up/Down Ascent Arrows & Auto GUI Scaling
  */
@@ -42,13 +42,18 @@
 
   function pad2(n) { return n < 10 ? ('0' + n) : String(n); }
 
-  function formatInitBanner(cycleTag) {
-    if (!cycleTag) return 'Initialized --';
+  function formatInitBanner(cycleTag, totalHours) {
+    var horizonNote = '';
+    if (totalHours && totalHours > 360) {
+      var fwdDays = Math.round((totalHours - 168) / 24);
+      if (fwdDays > 0) horizonNote = ' (-7d to +' + fwdDays + 'd)';
+    }
+    if (!cycleTag) return 'Initialized --' + horizonNote;
     var m = String(cycleTag).match(/^\d{4}-(\d{2})-(\d{2})T(\d{2})Z$/);
     if (m) {
-      return 'Initialized ' + parseInt(m[1], 10) + '/' + parseInt(m[2], 10) + ' at ' + m[3] + 'Z';
+      return 'Initialized ' + parseInt(m[1], 10) + '/' + parseInt(m[2], 10) + ' at ' + m[3] + 'Z' + horizonNote;
     }
-    return 'Initialized ' + cycleTag;
+    return 'Initialized ' + cycleTag + horizonNote;
   }
 
   function formatMstAndUtcFull(unixSec) {
@@ -833,7 +838,7 @@
 
   function updateZoomBadgeText() {
     if (!meteoZoomBadge) return;
-    var spanTxt = meteoSpanHrs >= 330 ? 'Full 14d' : ('±' + meteoSpanHrs + 'h');
+    var spanTxt = meteoSpanHrs >= 500 ? 'Full Run' : ('±' + meteoSpanHrs + 'h');
     meteoZoomBadge.textContent = spanTxt + ' · Scroll to zoom';
   }
   updateZoomBadgeText();
@@ -911,9 +916,9 @@
   });
 
   function getMeteoTimeBounds() {
-    if (!windField) return { tStart: 0, tEnd: 335 };
+    if (!windField) return { tStart: 0, tEnd: 551 };
     var numT = windField.times.length;
-    if (meteoSpanHrs >= 330) return { tStart: 0, tEnd: numT - 1 };
+    if (meteoSpanHrs >= 500 || meteoSpanHrs >= numT) return { tStart: 0, tEnd: numT - 1 };
 
     var half = meteoSpanHrs;
     var tStart = Math.max(0, anchorTIdx - half);
@@ -1464,7 +1469,7 @@
       mCtx.fillText(vC, padL + 12 + ovA + ovB, tyv);
     }
 
-    var tickStepHrs = tSpan <= 42 ? 6 : (tSpan <= 110 ? 12 : (tSpan <= 200 ? 24 : 48));
+    var tickStepHrs = tSpan <= 42 ? 6 : (tSpan <= 110 ? 12 : (tSpan <= 220 ? 24 : (tSpan <= 360 ? 48 : 72)));
     var includeTickHour = tickStepHrs < 24;
     mCtx.font = 'bold ' + fAxis + 'px sans-serif';
     mCtx.textAlign = 'center';
@@ -1607,7 +1612,7 @@
 
   meteoCanvas.addEventListener('wheel', function (e) {
     e.preventDefault();
-    var steps = [18, 36, 48, 72, 120, 168, 336];
+    var steps = [18, 36, 48, 72, 120, 192, 336, 560];
     var curPos = 2;
     for (var i = 0; i < steps.length; i++) {
       if (meteoSpanHrs >= steps[i]) curPos = i;
@@ -2587,7 +2592,7 @@
       resetParcelBtn.disabled = false;
       toggleMeteoBtn.disabled = false;
 
-      if (runBadge) runBadge.textContent = formatInitBanner(d.cycleTag);
+      if (runBadge) runBadge.textContent = formatInitBanner(d.cycleTag, d.times.length);
 
       renderColorbar();
       recomputeAllTrajectories();
