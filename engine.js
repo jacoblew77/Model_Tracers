@@ -1,5 +1,5 @@
 /**
- * Model Tracers — Multi-Model (NOAA GFS & ECMWF IFS) 8-Level Column Loader,
+ * Model Tracers — Multi-Model (NOAA GFS -7d..+16d & ECMWF IFS -7d..+15d) 8-Level Column Loader,
  * Native NWP Omega vs. O'Brien (1970) Kinematic Continuity Switcher,
  * Toggleable Sub-Grid Convective Updrafts & Petterssen (RK2) Trajectory Engine
  */
@@ -12,7 +12,7 @@
   var SUBSTEPS = 4;      // 15-minute Petterssen (1956) RK2 sub-steps per hour
   var BASEMAP_CACHE_NAME = 'model-tracers-ne50m-v1';
   var BASEMAP_CACHE_KEY = 'https://model-tracers.local/ne50m-v1.json';
-  var MTR2_FILE_CACHE_NAME = 'model-tracers-mtr2-files-v2';
+  var MTR2_FILE_CACHE_NAME = 'model-tracers-mtr2-files-v3';
   var DEM_CACHE_NAME = 'model-tracers-dem-v1';
   var MAX_CLIENT_RETRY_WAIT_MS = 4800;
 
@@ -68,7 +68,7 @@
         'https://openmeteo.s3.amazonaws.com/data/ncep_gfs025/static/meta.json'
       ],
       pastDays: 7,
-      forecastDays: 7,
+      forecastDays: 16,
       availabilityLagSec: 4 * 3600 + 20 * 60
     },
     ecmwf: {
@@ -83,7 +83,7 @@
         'https://openmeteo.s3.amazonaws.com/data/ecmwf_ifs025/static/meta.json'
       ],
       pastDays: 7,
-      forecastDays: 7,
+      forecastDays: 15,
       availabilityLagSec: 7 * 3600 + 30 * 60
     }
   };
@@ -143,6 +143,23 @@
     return nowIdx;
   }
 
+  function findValidTimeCount(sampleHourly, rawLen) {
+    var probeKeys = ['wind_speed_500hPa', 'wind_speed_700hPa', 'wind_speed_10m', 'pressure_msl'];
+    var refArr = null;
+    for (var i = 0; i < probeKeys.length; i++) {
+      if (Array.isArray(sampleHourly[probeKeys[i]])) {
+        refArr = sampleHourly[probeKeys[i]];
+        break;
+      }
+    }
+    if (!refArr) return rawLen;
+    var lastValid = rawLen - 1;
+    while (lastValid > 24 && (refArr[lastValid] === null || refArr[lastValid] === undefined || isNaN(refArr[lastValid]))) {
+      lastValid--;
+    }
+    return lastValid + 1;
+  }
+
   function attachUnifiedFields(domainObj) {
     var fields = domainObj.fields || {};
     var coreKeys = ['u', 'v', 'gh', 'mslp', 'temp', 'td', 'rh', 'prcp', 'pwat', 'cape', 'omega'];
@@ -153,15 +170,10 @@
     }
     domainObj.fields = fields;
     domainObj.nowIdx = findClosestNowIdx(domainObj.times);
-    loadedLevels[domainObj.modelId + '_' + domainObj.cycleTag + '_' + domainObj.level] = domainObj;
+    loadedLevels[domainObj.modelId + '_' + domainObj.cycleTag + '_' + domainObj.times.length + '_' + domainObj.level] = domainObj;
     return domainObj;
   }
 
-  /**
-   * Unit-safe hydrostatic conversion of Open-Meteo vertical_velocity_<level> to pressure velocity omega (Pa/s).
-   * Open-Meteo returns geometric w (+ upward) in wind_speed_unit ("m/s" when wind_speed_unit=ms),
-   * or pressure velocity directly if unit contains "Pa/s" or "hPa/s".
-   */
   function convertApiVerticalVelocityToOmegaPaS(rawVal, unitStr, pHpa, tempC) {
     if (rawVal === null || rawVal === undefined || isNaN(rawVal)) return 0;
     var u = String(unitStr || 'm/s').toLowerCase();
@@ -184,7 +196,6 @@
     return (0.622 * e) / Math.max(10, pHpa - 0.378 * e);
   }
 
-  // --- 1. PERMANENT DEM TERRAIN ELEVATION & HYPSOMETRIC SURFACE PRESSURE ---
   function analyticalOrographyMeters(lat, lon) {
     function gauss2D(lat0, lon0, sLat, sLon, peakM) {
       var d1 = (lat - lat0) / sLat;
@@ -295,13 +306,6 @@
     return Math.max(520, mslpHpa * Math.pow(Math.max(0.5, ratio), 5.25588));
   }
 
-  // --- 2. KINEMATIC CONTINUITY VERTICAL MOTION WITH O'BRIEN (1970) ADJUSTMENT ---
-  /**
-   * Computes kinematic vertical velocity omegaKin (Pa/s) strictly via spherical mass continuity
-   * + exact surface kinematic boundary condition + O'Brien (1970) 150 hPa mass-balance adjustment
-   * (zero dry-isentropic theta blending). Also populates 10m surface omegaModel boundary values
-   * when native pressure-level omegaModel is present on upper levels.
-   */
   function synthesizeColumnOmega(col) {
     var lvls = col.levels;
     var K = lvls.length;
@@ -337,7 +341,7 @@
 
     var divCol = new Float32Array(K);
     var rawW = new Float32Array(K);
-    var pTopPa = 15000; // 150 hPa O'Brien (1970) upper boundary
+    var pTopPa = 15000;
 
     for (var r = 0; r < nLat; r++) {
       var latRad = (ref.minLat + r * ref.dLat) * deg2rad;
@@ -426,7 +430,6 @@
       var lvName = lvls[kf];
       var dObj = col.byLevel[lvName];
       dObj.omegaKin = omegasKin[kf];
-      // Surface 10m level inherits exact terrain lower-boundary omegaSfc for model-omega vertical interpolation
       if (lvName === '10m' && anyNativeUpperOmega && !dObj.omegaModel) {
         dObj.omegaModel = omegasKin[0];
       }
@@ -439,7 +442,6 @@
     col.has3DOmega = true;
   }
 
-  // --- 3. PER-FILE INCREMENTAL CACHESTORAGE + MTR2 DECODER ---
   function unpackMtr2Buffer(buf) {
     var dv = new DataView(buf);
     if (buf.byteLength < 16 ||
@@ -470,8 +472,8 @@
     return { meta: meta, fields: fields };
   }
 
-  async function fetchMtr2FileIncremental(staticDir, modelId, cycleTag, omegaVerTag, fname, bustHttpCache) {
-    var cacheUrl = 'https://model-tracers.local/mtr2/' + modelId + '/' + cycleTag + '_' + omegaVerTag + '/' + fname;
+  async function fetchMtr2FileIncremental(staticDir, modelId, cycleTag, cacheTag, fname, bustHttpCache) {
+    var cacheUrl = 'https://model-tracers.local/mtr2/' + modelId + '/' + cycleTag + '_' + cacheTag + '/' + fname;
     if (!bustHttpCache && global.caches) {
       try {
         var cache = await caches.open(MTR2_FILE_CACHE_NAME);
@@ -555,7 +557,7 @@
     var wKinSynth = blendArr(ds0.omegaKin, ds1.omegaKin);
     var wModSynth = (ds0.omegaModel && ds1.omegaModel) ? blendArr(ds0.omegaModel, ds1.omegaModel) : null;
 
-    var synth = attachUnifiedFields({
+    return attachUnifiedFields({
       modelId: ds0.modelId,
       modelName: ds0.modelName,
       cycleTag: ds0.cycleTag,
@@ -588,7 +590,6 @@
         cape: ds0.fields.cape
       }
     });
-    return synth;
   }
 
   async function tryLoadStaticPagesColumn(modelCfg, activeLevel, bustHttpCache, onLog) {
@@ -605,19 +606,20 @@
         var availLvls = ALL_LEVELS.filter(function (l) { return Boolean(manifest.levelFiles[l]); });
         if (!availLvls.length) continue;
 
-        var omegaVerTag = manifest.hasModelOmega ? 'mOmega1' : 'mOmega0';
-        var colKey = modelCfg.id + '_' + manifest.cycleTag + '_' + availLvls.length + '_' + omegaVerTag;
+        var numTManifest = manifest.numT || 336;
+        var cacheTag = numTManifest + 'h_' + (manifest.hasModelOmega ? 'mOmega1' : 'mOmega0');
+        var colKey = modelCfg.id + '_' + manifest.cycleTag + '_' + availLvls.length + '_' + cacheTag;
         if (!bustHttpCache && loadedColumns[colKey]) {
           var existingCol = loadedColumns[colKey];
           return existingCol.byLevel[activeLevel] || interpolateSyntheticLevelDataset(existingCol, activeLevel);
         }
 
         var sfcPromise = fetchMtr2FileIncremental(
-          dirPath, modelCfg.id, manifest.cycleTag, omegaVerTag, manifest.surfaceFile, bustHttpCache
+          dirPath, modelCfg.id, manifest.cycleTag, cacheTag, manifest.surfaceFile, bustHttpCache
         );
         var lvlPromises = availLvls.map(function (lvl) {
           return fetchMtr2FileIncremental(
-            dirPath, modelCfg.id, manifest.cycleTag, omegaVerTag, manifest.levelFiles[lvl], bustHttpCache
+            dirPath, modelCfg.id, manifest.cycleTag, cacheTag, manifest.levelFiles[lvl], bustHttpCache
           );
         });
 
@@ -676,7 +678,6 @@
           });
         }
 
-        // Synthesize CAPE or PWAT in-memory if an older/partial snapshot omitted either
         if (!hasCape && byLevel['850hPa'] && byLevel['500hPa']) {
           var t850 = byLevel['850hPa'].fields.temp, td850 = byLevel['850hPa'].fields.td;
           var t500 = byLevel['500hPa'].fields.temp;
@@ -720,29 +721,26 @@
           byLevel[k].hasModelOmega = colBundle.hasModelOmega;
         });
         loadedColumns[colKey] = colBundle;
-        pruneStaleMtr2Cache(modelCfg.id, manifest.cycleTag + '_' + omegaVerTag);
+        pruneStaleMtr2Cache(modelCfg.id, manifest.cycleTag + '_' + cacheTag);
 
         if (onLog) {
           onLog(
             'Loaded ' + modelCfg.name + ' ' + availLvls.length + '-level column (Run ' + manifest.cycleTag +
-            ', modelOmega=' + colBundle.hasModelOmega + ').',
+            ', ' + numTManifest + 'h, modelOmega=' + colBundle.hasModelOmega + ').',
             'log-ok'
           );
         }
         return byLevel[activeLevel] || interpolateSyntheticLevelDataset(colBundle, activeLevel);
-      } catch (e) {
-        /* try next candidate static path */
-      }
+      } catch (e) { /* try next */ }
     }
     return null;
   }
 
-  // --- 4. CAPPED NON-STALLING LIVE FALLBACK (SUPPORTS GFS & ECMWF) ---
   async function fetchJsonCapped(url, maxRetries, onLog) {
     var attempt = 0;
     while (attempt <= maxRetries) {
       var ctrl = new AbortController();
-      var timer = setTimeout(function () { ctrl.abort(); }, 18000);
+      var timer = setTimeout(function () { ctrl.abort(); }, 20000);
       try {
         var res = await fetch(url, { signal: ctrl.signal });
         clearTimeout(timer);
@@ -815,7 +813,6 @@
     return results;
   }
 
-  // --- 5. 1:50m NATURAL EARTH VECTOR BASEMAP LOADER ---
   function simplifyRing(ring, tol, closePoly) {
     var out = [];
     var prevLat = -999, prevLon = -999;
@@ -920,7 +917,6 @@
     return compiled;
   }
 
-  // --- 6. MULTI-MODEL DOMAIN & 8-LEVEL 3D COLUMN FETCHER ---
   function safeVal(arr, t, fallback) {
     if (!arr) return fallback;
     if (arr[t] !== null && arr[t] !== undefined && !isNaN(arr[t])) return arr[t];
@@ -940,7 +936,7 @@
     if (pagesColLevel) return pagesColLevel;
 
     var latestCycleTag = await resolveLatestModelCycle(modelCfg);
-    var colKey = modelCfg.id + '_' + latestCycleTag + '_live';
+    var colKey = modelCfg.id + '_' + latestCycleTag + '_live_' + modelCfg.pastDays + '_' + modelCfg.forecastDays;
     if (!forceRefresh && loadedColumns[colKey]) {
       var liveCol = loadedColumns[colKey];
       return liveCol.byLevel[level] || interpolateSyntheticLevelDataset(liveCol, level);
@@ -992,7 +988,7 @@
       );
     }
 
-    var batchResults = await fetchSequentialBatches(urls, 650, onProgress, onLog);
+    var batchResults = await fetchSequentialBatches(urls, 750, onProgress, onLog);
     var flatResults = [];
     batchResults.forEach(function (res) {
       if (Array.isArray(res)) flatResults = flatResults.concat(res);
@@ -1007,8 +1003,9 @@
     }
 
     var sampleUnits = flatResults[0].hourly_units || {};
-    var times = flatResults[0].hourly.time;
-    var numT = times.length;
+    var rawTimes = flatResults[0].hourly.time;
+    var numT = findValidTimeCount(flatResults[0].hourly, rawTimes.length);
+    var times = rawTimes.slice(0, numT);
     var numPts = flatResults.length;
     var totalLen = numPts * numT;
     var deg2rad = Math.PI / 180;
@@ -1149,7 +1146,6 @@
     return byLevel[level];
   }
 
-  // --- 7. 2D & 8-LEVEL 3D LOG-PRESSURE INTERPOLATION ---
   function catmullRom(p0, p1, p2, p3, t, monotonic) {
     var t2 = t * t, t3 = t2 * t;
     var val = 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
@@ -1449,7 +1445,6 @@
     return outBuf;
   }
 
-  // --- 8. PETTERSSEN (1956) RK2 TRAJECTORY + TOGGLEABLE SUB-GRID CONVECTION ---
   function getWindAt(wf, lat, lon, tFloat) {
     var u = bilerpField(wf, wf.u, lat, lon, tFloat);
     if (u === null) return null;
@@ -1457,13 +1452,6 @@
     return { u: u, v: v };
   }
 
-  /**
-   * Toggleable sub-grid convective updraft parameterization (separate from grid-scale omega):
-   * - Active ONLY when Convection toggle is ON during forward integration (t > t0).
-   * - Triggers when a parcel at p >= 560 hPa encounters rainfall >= 0.35 mm/hr, CAPE >= 140 J/kg,
-   *   and RH >= 70%, sustaining buoyant ascent up to CAPE-scaled equilibrium anvil outflow (240-340 hPa).
-   * - When toggled OFF, returns { omegaConv: 0, active: false } everywhere.
-   */
   function evaluateConvectiveOmega(st, pHpa, inUpdraftTube) {
     var cape = st.cape || 0;
     var prcp = st.prcp || 0;
@@ -1617,7 +1605,6 @@
     return traj;
   }
 
-  // --- 9. METEOGRAM & BOLTON (1980) THERMODYNAMIC DIAGNOSTICS EXTRACTOR ---
   function computeThermodynamics(tC, tdC, pHpa) {
     var tK = tC + 273.15;
     var tdK = Math.min(tK, tdC + 273.15);
@@ -1650,7 +1637,7 @@
       pNoConvHpa: baselineNoConvTraj ? new Float32Array(numT) : null,
       zKm: new Float32Array(numT),
       omegaPaS: new Float32Array(numT),
-      ascentHpaHr: new Float32Array(numT), // -omega * 36 (hPa/hr, + = rising)
+      ascentHpaHr: new Float32Array(numT),
       wCmS: new Float32Array(numT),
       temp: new Float32Array(numT),
       td: new Float32Array(numT),
@@ -1745,7 +1732,6 @@
     };
   }
 
-  // --- 10. ARTIFACT-FREE SYNOPTIC CONTOUR UPSAMPLER ---
   function smoothSynoptic2D(src, nLat, nLon, minLat, dLat, passes) {
     var cur = src;
     for (var p = 0; p < passes; p++) {
