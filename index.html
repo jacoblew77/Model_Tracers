@@ -27,7 +27,7 @@
       <button type="button" id="unitBtn" class="mini-btn" title="Toggle Temperature Units (°F / °C)">°F</button>
     </div>
   </div>
-  <div class="subtitle">GFS &amp; ECMWF air-parcel trajectories &amp; synoptic diagnostics (-7d to +7d).</div>
+  <div class="subtitle">GFS (-7d to +16d) &amp; ECMWF (-7d to +15d) air-parcel trajectories &amp; synoptic diagnostics.</div>
 
   <div class="row">
     <label for="modelSelect">Forecast Model</label>
@@ -167,7 +167,7 @@
     </div>
 
     <div class="meteo-right">
-      <span id="meteoZoomBadge" class="meteo-zoom-hint" title="Scroll mouse wheel over chart to zoom time window (±18h to 14d)">±48h · Scroll to zoom</span>
+      <span id="meteoZoomBadge" class="meteo-zoom-hint" title="Scroll mouse wheel over chart to zoom time window (±18h to Full Run)">±48h · Scroll to zoom</span>
       <button type="button" id="closeMeteoBtn" class="mini-btn" title="Close Meteogram">✕</button>
     </div>
   </div>
@@ -203,9 +203,9 @@
   </div>
 
   <div class="slider-wrap">
-    <div id="nowTick" class="tick-marker tick-now" style="left:50%;">▼ NOW</div>
-    <div id="seedTick" class="tick-marker tick-seed" style="left:50%;">◆ SEED</div>
-    <input type="range" id="timeSlider" min="0" max="335" value="168" step="1" disabled />
+    <div id="nowTick" class="tick-marker tick-now" style="left:30%;">▼ NOW</div>
+    <div id="seedTick" class="tick-marker tick-seed" style="left:30%;">◆ SEED</div>
+    <input type="range" id="timeSlider" min="0" max="551" value="168" step="1" disabled />
   </div>
 
   <div class="legend">
