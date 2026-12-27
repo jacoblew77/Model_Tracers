@@ -1,9 +1,9 @@
 /**
- * Scheduled Multi-Model (NOAA GFS -7d..+16d & ECMWF IFS -7d..+15d) 8-Level Static Binary Builder
+ * Scheduled Multi-Model (NOAA GFS -4d..+16d & ECMWF IFS -4d..+15d) 8-Level Static Binary Builder
  * Zero npm dependencies (Node 20/24+).
- * - Ingests native pressure-level vertical_velocity_*hPa and converts unit-safely to omega (Pa/s).
+ * - Sized at 15x21 (315 nodes, 7 batches) so combined GFS + ECMWF stays under Open-Meteo's 5,000 calls/hr limit.
+ * - Fails fast on hourly 429 limits (Retry-After > 75s) and salvages live Pages cache in <2s.
  * - Incrementally reuses up-to-date model caches per model & per file from deployed GitHub Pages.
- * - Trims any trailing null-padded hours past the valid end of a model cycle.
  */
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -22,8 +22,8 @@ const BASIN = {
   maxLat: 65,
   minLon: -165,
   maxLon: -45,
-  nLat: 21, // 3.75° lat spacing
-  nLon: 29, // ~4.29° lon spacing (609 nodes)
+  nLat: 15, // ~5.36° lat spacing (bicubic upsampled 4x in client)
+  nLon: 21, // 6.00° lon spacing (315 nodes = 7 batches of 45)
   label: 'Moisture Basin (10°S–65°N, 165°W–45°W)'
 };
 
@@ -52,7 +52,7 @@ const MODELS = [
     ],
     lagSec: 4 * 3600 + 20 * 60,
     cycleIntervalHrs: 6,
-    pastDays: 7,
+    pastDays: 4,
     forecastDays: 16, // Full GFS 384-hour forecast domain
     mirrorRootData: true
   },
@@ -66,7 +66,7 @@ const MODELS = [
     ],
     lagSec: 7 * 3600 + 30 * 60,
     cycleIntervalHrs: 6,
-    pastDays: 7,
+    pastDays: 4,
     forecastDays: 15, // Full ECMWF IFS 360-hour forecast domain
     mirrorRootData: false
   }
@@ -90,7 +90,7 @@ function httpGetRaw(urlStr, timeoutMs = 45000, redirectsLeft = 4) {
       {
         agent: false,
         headers: {
-          'User-Agent': 'Model-Tracers-MultiModel-Builder/3.1',
+          'User-Agent': 'Model-Tracers-MultiModel-Builder/3.2',
           'Accept-Encoding': 'gzip, deflate',
           'Connection': 'close'
         }
@@ -194,7 +194,8 @@ async function stageReusableModelCache(baseUrl, modelCfg, modelDir, targetCycleT
       if (!manRes.ok) continue;
       const manifest = JSON.parse(manRes.buffer.toString('utf8'));
 
-      if (manifest.format !== 'MTR2' || manifest.nLat !== BASIN.nLat || manifest.nLon !== BASIN.nLon) continue;
+      if (manifest.format !== 'MTR2') continue;
+      if (!allowStaleFallback && (manifest.nLat !== BASIN.nLat || manifest.nLon !== BASIN.nLon)) continue;
       if (manifest.modelId && manifest.modelId !== modelCfg.id) continue;
 
       if (!allowStaleFallback && manifest.cycleTag !== targetCycleTag) {
@@ -202,12 +203,11 @@ async function stageReusableModelCache(baseUrl, modelCfg, modelDir, targetCycleT
         return emptyState;
       }
 
-      // Require matching extended forecastDays/pastDays horizon unless salvaging on error fallback
       if (!allowStaleFallback &&
           (manifest.forecastDays !== modelCfg.forecastDays || manifest.pastDays !== modelCfg.pastDays)) {
         console.log(
           `[${modelCfg.id.toUpperCase()}] Live Pages horizon (${manifest.pastDays || 7}d/${manifest.forecastDays || 7}d) ` +
-          `differs from target (${modelCfg.pastDays}d/${modelCfg.forecastDays}d); rebuilding extended horizon.`
+          `differs from target (${modelCfg.pastDays}d/${modelCfg.forecastDays}d); rebuilding.`
         );
         return emptyState;
       }
@@ -253,14 +253,19 @@ async function stageReusableModelCache(baseUrl, modelCfg, modelDir, targetCycleT
 }
 
 async function fetchBatchWithCiRetry(url, modelId, batchIdx, totalBatches) {
-  for (let attempt = 0; attempt < 5; attempt++) {
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const res = await httpGetRaw(url, 60000);
+      const res = await httpGetRaw(url, 45000);
       if (res.status === 429) {
         const retryHdr = parseFloat(res.headers['retry-after']);
+        // If Open-Meteo demands >75s wait (hourly/daily quota exhausted) or we're on final attempt, fail fast to salvage cache
+        if ((!Number.isNaN(retryHdr) && retryHdr > 75) || attempt === maxAttempts - 1) {
+          throw new Error(`Open-Meteo HTTP 429 rate limit (Retry-After=${retryHdr || 'unset'}s); failing fast to salvage cache.`);
+        }
         const waitMs = (!Number.isNaN(retryHdr) && retryHdr > 0)
-          ? Math.min(120000, retryHdr * 1000 + 2500)
-          : 65000;
+          ? (retryHdr * 1000 + 2000)
+          : 62000;
         console.log(`[${modelId.toUpperCase()}] Batch ${batchIdx + 1}/${totalBatches} hit 429; waiting ${(waitMs / 1000).toFixed(0)}s...`);
         await sleep(waitMs);
         continue;
@@ -273,12 +278,14 @@ async function fetchBatchWithCiRetry(url, modelId, batchIdx, totalBatches) {
       }
       return JSON.parse(res.buffer.toString('utf8'));
     } catch (err) {
-      if (err.status === 400) throw err;
-      if (attempt === 4) throw err;
-      console.log(`[${modelId.toUpperCase()}] Batch ${batchIdx + 1} error (${err.message}), retry ${attempt + 1}/4...`);
-      await sleep(5000 * (attempt + 1));
+      if (err.status === 400 || String(err.message).includes('429 rate limit') || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      console.log(`[${modelId.toUpperCase()}] Batch ${batchIdx + 1} error (${err.message}), retry ${attempt + 1}/${maxAttempts - 1}...`);
+      await sleep(4000 * (attempt + 1));
     }
   }
+  throw new Error(`Batch ${batchIdx + 1}/${totalBatches} failed after ${maxAttempts} attempts`);
 }
 
 function safeVal(arr, t, fallback) {
@@ -491,11 +498,10 @@ async function buildModelSnapshots(modelCfg, modelDir, cycleTag, cacheState) {
   }
 
   const varList = await filterSupportedVariables(modelCfg, Array.from(varSet));
-  const BATCH_SIZE = 44; // 14 batches for 609 nodes
+  const BATCH_SIZE = 45; // 7 batches for 315 nodes
   const totalDays = modelCfg.pastDays + modelCfg.forecastDays;
-  // Account for Open-Meteo's days/14 weight multiplier so batches stay below 600 weighted calls/min
   const weightPerBatch = BATCH_SIZE * Math.max(1, varList.length / 10) * Math.max(1, totalDays / 14);
-  const staggerMs = Math.max(7500, Math.ceil((weightPerBatch / 440) * 60000));
+  const staggerMs = Math.max(8500, Math.ceil((weightPerBatch / 450) * 60000));
 
   const urls = [];
   for (let k = 0; k < reqLats.length; k += BATCH_SIZE) {
@@ -512,7 +518,7 @@ async function buildModelSnapshots(modelCfg, modelDir, cycleTag, cacheState) {
   console.log(
     `[${modelCfg.id.toUpperCase()}] Run ${cycleTag} (-${modelCfg.pastDays}d..+${modelCfg.forecastDays}d): ` +
     `Reusing ${reusedCount} level(s), surface=${cacheState.reusedSurface}; ` +
-    `fetching [${missingLevels.join(', ')}] (${varList.length} vars, ${(staggerMs / 1000).toFixed(1)}s pacing)...`
+    `fetching [${missingLevels.join(', ')}] (${varList.length} vars, ${urls.length} batches, ${(staggerMs / 1000).toFixed(1)}s pacing)...`
   );
 
   const flatResults = [];
@@ -760,8 +766,8 @@ async function main() {
 
     const needsDownload = !cacheState.reusedSurface || LEVELS.some((l) => !cacheState.reusedLevelFiles[l]);
     if (mIdx > 0 && needsDownload) {
-      console.log('Pausing 20s between models to keep Open-Meteo rolling rate window clear...');
-      await sleep(20000);
+      console.log('Pausing 12s between models...');
+      await sleep(12000);
     }
 
     try {
