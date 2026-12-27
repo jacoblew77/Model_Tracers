@@ -4,8 +4,7 @@ on:
   push:
     branches: [main]
   schedule:
-    # GFS 00/06/12/18Z availability (~4h35m lag) + ECMWF IFS 00/06/12/18Z availability (~7h45m lag)
-    - cron: '35 4,10,16,22 * * *'
+    # 4 synchronized runs/day (~7h45m after 00/06/12/18Z cycles) when BOTH GFS and ECMWF IFS are ready
     - cron: '45 1,7,13,19 * * *'
   workflow_dispatch:
     inputs:
